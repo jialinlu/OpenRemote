@@ -114,6 +114,16 @@ class RelayClient extends EventEmitter {
           if (message.type === 'error') {
             if (typeof message.code !== 'string' || message.code.length > 64 || typeof message.message !== 'string' || message.message.length > 256 ||
               (message.to !== undefined && (typeof message.to !== 'string' || !ID_PATTERN.test(message.to)))) throw new Error('Invalid error response');
+            if (message.code === 'session-replaced') {
+              this.generation++;
+              cleanup();
+              this.ws = null;
+              this.cleanupSocket = null;
+              ws.terminate();
+              this.state('disconnected', '同一设备身份已在其他实例连接，本实例已停止自动重连。');
+              this.emit('message', message);
+              return;
+            }
           } else {
             if (phase !== 'ready') throw new Error('Message before authentication');
             if (message.type === 'presence') {

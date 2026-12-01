@@ -51,7 +51,7 @@ function resolveWithTimeout(resolveProxy, address, timeoutMs, signal) {
 // A resolver returns Chromium/PAC syntax, e.g. "PROXY localhost:7890; DIRECT".
 // Respect its first route; never silently bypass an unavailable or unsupported
 // required proxy. DIRECT may still honor an explicitly set process proxy.
-async function createProxyAgent(address, { resolveProxy, env = process.env, timeoutMs = 12000, signal } = {}) {
+async function resolveProxyUrl(address, { resolveProxy, env = process.env, timeoutMs = 12000, signal } = {}) {
   const url = new URL(address);
   if (isLoopback(url)) return undefined;
   let selected = '';
@@ -68,6 +68,11 @@ async function createProxyAgent(address, { resolveProxy, env = process.env, time
   }
   if (!selected) selected = environmentProxy(url, env);
   if (!selected) return undefined;
-  return new HttpsProxyAgent(validatedProxy(selected));
+  return validatedProxy(selected);
 }
-module.exports = { createProxyAgent };
+
+async function createProxyAgent(address, options = {}) {
+  const proxy = await resolveProxyUrl(address, options);
+  return proxy ? new HttpsProxyAgent(proxy) : undefined;
+}
+module.exports = { createProxyAgent, resolveProxyUrl };

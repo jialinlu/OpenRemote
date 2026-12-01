@@ -15,8 +15,8 @@ async function start(t, options = {}) {
   return { server, url: `ws://127.0.0.1:${address.port}`, httpUrl: `http://127.0.0.1:${address.port}` };
 }
 
-async function connect(url, identity = createIdentity()) {
-  const ws = new WebSocket(url);
+async function connect(url, identity = createIdentity(), headers = undefined) {
+  const ws = new WebSocket(url, headers ? { headers } : undefined);
   const queue = [];
   const waiters = [];
   ws.on('message', data => {
@@ -67,17 +67,40 @@ test('presence requires authentication and never returns a device roster', async
   assert.deepEqual(await alice.next(), { type: 'presence', id: unknown.id, online: false });
 });
 
-test('invalid auth cannot displace an authenticated device', async t => {
+test('invalid auth cannot displace an authenticated device; valid re-auth replaces stale socket', async t => {
   const { url } = await start(t);
   const alice = await connect(url);
   await alice.auth();
   const attacker = await connect(url);
   attacker.send({ type: 'auth', identity: publicIdentity(alice.identity), signature: signAuth(attacker.identity, attacker.challenge) });
   assert.equal((await attacker.next()).code, 'auth-failed');
-  const duplicate = await connect(url, alice.identity);
-  assert.equal((await duplicate.auth()).code, 'device-online');
   alice.send({ type: 'probe', to: alice.identity.id });
   assert.equal((await alice.next()).online, true);
+
+  const reconnected = await connect(url, alice.identity);
+  assert.deepEqual(await reconnected.auth(), { type: 'ready', id: alice.identity.id });
+  assert.equal((await alice.next()).code, 'session-replaced');
+  const [code] = await once(alice.ws, 'close');
+  assert.equal(code, 1008);
+  reconnected.send({ type: 'probe', to: alice.identity.id });
+  assert.equal((await reconnected.next()).online, true);
+});
+
+test('proxy-aware IP rate limiting isolates clients behind a trusted reverse proxy', async t => {
+  const { url: untrustedUrl } = await start(t, { maxConnectionsPerIp: 1, trustProxy: false });
+  await connect(untrustedUrl, createIdentity(), { 'X-Real-IP': '198.51.100.10' });
+  const spoofed = new WebSocket(untrustedUrl, { headers: { 'X-Real-IP': '198.51.100.11' } });
+  const [untrustedErr] = await once(spoofed, 'error');
+  assert.match(untrustedErr.message, /503/);
+
+  const { url: trustedUrl } = await start(t, { maxConnectionsPerIp: 1, trustProxy: true });
+  const first = await connect(trustedUrl, createIdentity(), { 'X-Real-IP': '198.51.100.10' });
+  const second = await connect(trustedUrl, createIdentity(), { 'X-Real-IP': '198.51.100.11' });
+  assert.equal((await first.auth()).type, 'ready');
+  assert.equal((await second.auth()).type, 'ready');
+  const blockedSameIp = new WebSocket(trustedUrl, { headers: { 'X-Real-IP': '198.51.100.10' } });
+  const [trustedErr] = await once(blockedSameIp, 'error');
+  assert.match(trustedErr.message, /503/);
 });
 
 test('reusing a signature on another relay connection fails', async t => {

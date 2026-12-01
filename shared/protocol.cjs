@@ -12,8 +12,20 @@ const ID_PATTERN = /^[a-f0-9]{64}$/;
 const TYPE_PATTERN = /^[a-z][a-z0-9-]{0,47}$/;
 const INVITATION_PREFIX = 'bridge1.';
 
-function assert(condition, message) {
-  if (!condition) throw new Error(message);
+function assert(condition, message, code) {
+  if (!condition) {
+    const error = new Error(message);
+    if (code) error.code = code;
+    throw error;
+  }
+}
+
+const publicKeyCache = new Map();
+const privateKeyCache = new Map();
+function cacheKey(cache, id, value) {
+  if (cache.size >= 128) cache.delete(cache.keys().next().value);
+  cache.set(id, value);
+  return value;
 }
 
 function plainObject(value) {
@@ -31,17 +43,23 @@ function decodeBase64(value, maxBytes, exactBytes) {
 }
 
 function publicKey(value, expectedType) {
+  const cacheId = `${expectedType}:${value}`;
+  const cached = publicKeyCache.get(cacheId);
+  if (cached) return cached;
   const der = decodeBase64(value, 128);
   const key = crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
   assert(key.asymmetricKeyType === expectedType, 'Invalid public key type');
   assert(key.export({ format: 'der', type: 'spki' }).equals(der), 'Noncanonical public key');
-  return key;
+  return cacheKey(publicKeyCache, cacheId, key);
 }
 
 function privateKey(value, expectedType) {
+  const cacheId = `${expectedType}:${value}`;
+  const cached = privateKeyCache.get(cacheId);
+  if (cached) return cached;
   const key = crypto.createPrivateKey({ key: decodeBase64(value, 192), format: 'der', type: 'pkcs8' });
   assert(key.asymmetricKeyType === expectedType, 'Invalid private key type');
-  return key;
+  return cacheKey(privateKeyCache, cacheId, key);
 }
 
 function idForPublicKey(value) {
@@ -156,10 +174,10 @@ function open(identity, peer, envelope, replayCache) {
   assert(replayCache instanceof Map, 'A replay cache is required');
   assert(envelope.to === identity.id && envelope.from === peer.id, 'Wrong message recipient or sender');
   assert(envelope.publicKey === peer.publicKey && envelope.boxPublicKey === peer.boxPublicKey, 'Pinned device key mismatch');
-  const now = Date.now();
-  assert(Math.abs(now - envelope.sentAt) <= MAX_AGE_MS, 'Expired message');
   assert(crypto.verify(null, authenticatedBytes(envelope), publicKey(peer.publicKey, 'ed25519'), Buffer.from(envelope.signature, 'base64')),
     'Invalid message signature');
+  const now = Date.now();
+  assert(Math.abs(now - envelope.sentAt) <= MAX_AGE_MS, 'Expired message', 'BRIDGEDESK_EXPIRED');
   const replayKey = `${envelope.from}:${envelope.nonce}`;
   // Expiry uses the sender timestamp plus tolerance, not time of receipt. A valid
   // future-dated message must remain cached until its whole acceptance window ends.

@@ -19,7 +19,7 @@ const oldUrl = 'wss://old.example/', nextUrl = 'wss://next.example/';
 // Exercise the real IPC handlers and signed messages using synthetic displays,
 // memory-only relay transports and a temporary directory. No OS input or capture.
 async function desktop(t, { openSshTerminal = async () => { throw new Error('Unexpected terminal launch'); },
-  terminalDialog, terminalWindows = [] } = {}) {
+  terminalDialog, desktopDialog, terminalWindows = [], clipboardText = '本地剪贴板内容' } = {}) {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'openremote-flow-'));
   t.after(() => fs.rm(folder, {recursive:true, force:true}));
   const handlers = new Map(), windows = new Map(), clients = new Map(), availability = new Map();
@@ -61,13 +61,13 @@ async function desktop(t, { openSshTerminal = async () => { throw new Error('Une
   const app = Object.assign(new EventEmitter(), {isPackaged:false, requestSingleInstanceLock:()=>true,
     whenReady:()=>Promise.resolve(), getVersion:()=>'test', getPath:()=>folder, setName(){}, setAboutPanelOptions(){}, setPath(){}});
   const electron = {app, BrowserWindow:Window, screen, ipcMain:{handle:(name, fn)=>handlers.set(name, fn)},
-    clipboard:{writeText:value=>clipboardWrites.push(value)},
+    clipboard:{writeText:value=>clipboardWrites.push(value), readText:()=>clipboardText},
     safeStorage:{isEncryptionAvailable:()=>true, encryptString:value=>{ if (saveFailure) throw new Error('test disk failure'); return Buffer.from(value); }},
     Menu:{setApplicationMenu(){}, buildFromTemplate:items=>items}, Tray:class extends EventEmitter {setToolTip(){} setContextMenu(){}},
     nativeImage:{createFromPath:()=>({resize(){}})}, systemPreferences:{getMediaAccessStatus:()=>'granted'},
     powerMonitor:Object.assign(new EventEmitter(), {getSystemIdleState:()=>'active'}),
     powerSaveBlocker:{start:()=>1, isStarted:()=>true, stop(){}}, globalShortcut:{register:()=>true},
-    dialog:{showMessageBox:async (_parent, options) => options.title === '远程终端请求' ? terminalDialog(options) : {response:1}, showErrorBox:(_title, message)=>assert.fail(message)},
+    dialog:{showMessageBox:async (_parent, options) => options.title === '远程终端请求' ? terminalDialog(options) : options.title === '远程桌面请求' && desktopDialog ? desktopDialog(options) : {response:1}, showErrorBox:(_title, message)=>assert.fail(message)},
     session:{defaultSession:{setPermissionRequestHandler(){}, setPermissionCheckHandler(){}}},
     desktopCapturer:{getSources:async()=>{ captures++; return displays.map(d=>({id:'source-'+d.id, display_id:String(d.id)})); }},
   };
@@ -117,7 +117,16 @@ async function desktop(t, { openSshTerminal = async () => { throw new Error('Une
     fromPeer('pair-request', {peer, pairCode:(await control('snapshot')).pairingCode, pairNonce:randomUUID()});
     await control('approve-pair', peer.id);
   }
-  return {control, call, pair, fromPeer, received, peer, clients, availability, screen, clipboardWrites,
+  function fromPeerRaw(envelope) {
+    clients.get(oldUrl).emit('message', {type:'relay', envelope});
+  }
+  function sealSkewed(type, payload, offsetMs) {
+    const realNow = Date.now;
+    Date.now = () => realNow() + offsetMs;
+    try { return protocol.seal(identity, initial.self, type, payload); }
+    finally { Date.now = realNow; }
+  }
+  return {control, call, pair, fromPeer, fromPeerRaw, sealSkewed, received, peer, clients, availability, screen, clipboardWrites,
     nativeEvents, acknowledgeRelease:()=>confirmRelease(),
     remove(display) {displays = displays.filter(d=>d.id !== display); screen.emit('display-removed', {}, {id:display});},
     captureCount:()=>captures, failWrites:()=>{saveFailure = true;}, advance:ms=>{clockOffset += ms;}};
@@ -444,4 +453,88 @@ test('a failed disk write while revoking access still closes the shared terminal
   assert.equal((await app.control('snapshot')).session,null);
   await assert.rejects(app.control('peer-control', app.peer.id, true), /disk failure/);
   assert.equal((await app.control('snapshot')).peers[0].allowControl,false);
+});
+
+test('desktop access policy supports terminal-only restriction and owner-confirmed desktop sessions', async t => {
+  const desktopPrompts = [], terminalPrompts = [], terminalWindows = [];
+  const app = await desktop(t, {
+    desktopDialog: options => new Promise(resolve => desktopPrompts.push({ options, resolve })),
+    terminalDialog: async options => { terminalPrompts.push(options); return { response: 1 }; },
+    terminalWindows,
+  });
+  await app.pair();
+  await app.control('peer-desktop-access', app.peer.id, 'terminal-only');
+  assert.equal((await app.control('snapshot')).peers[0].desktopAccess, 'terminal-only');
+
+  const blockedDesktop = randomUUID();
+  app.fromPeer('session-request', { sessionId: blockedDesktop, inputPolicyVersion: 1 });
+  assert.equal((await app.control('snapshot')).session, null);
+  assert.ok(app.received().some(m => m.type === 'session-rejected' && m.payload.sessionId === blockedDesktop && /仅允许.*远程终端/.test(m.payload.reason)));
+
+  const terminalId = randomUUID();
+  app.fromPeer('terminal-request', { sessionId: terminalId, inputPolicyVersion: 1 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(terminalPrompts.length, 1);
+  assert.equal((await app.control('snapshot')).session.kind, 'terminal');
+  terminalWindows[0].options.onFocus(false);
+  assert.equal((await app.control('snapshot')).session.terminalFocused, false);
+  await app.control('disconnect', terminalId);
+
+  await app.control('peer-desktop-access', app.peer.id, 'confirm');
+  const confirmedDesktop = randomUUID();
+  app.fromPeer('session-request', { sessionId: confirmedDesktop, inputPolicyVersion: 1 });
+  assert.equal(desktopPrompts.length, 1);
+  assert.equal((await app.control('snapshot')).session, null);
+  desktopPrompts[0].resolve({ response: 1 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await app.control('snapshot')).session?.sessionId, confirmedDesktop);
+  assert.equal((await app.control('snapshot')).session?.kind, 'desktop');
+
+  // Switching to terminal-only during an active desktop session revokes desktop sharing immediately.
+  await app.control('peer-desktop-access', app.peer.id, 'terminal-only');
+  assert.equal((await app.control('snapshot')).session, null);
+});
+
+test('viewer clipboard helper enforces viewer-only role, size limits, and display switching respects host lock', async t => {
+  const app = await desktop(t, { clipboardText: '粘贴到远端的内容' });
+  await app.pair();
+  const viewerSession = await app.control('connect', app.peer.id);
+  assert.equal(await app.call('session.html', 'read-clipboard'), '粘贴到远端的内容');
+  await app.control('disconnect', viewerSession.sessionId);
+
+  // Locked displayId ('2') must not expose switchable displays or allow switching to display 1.
+  const lockedSession = randomUUID();
+  app.fromPeer('session-request', { sessionId: lockedSession, inputPolicyVersion: 1 });
+  const lockedSource = await app.call('session.html', 'capture-source', lockedSession);
+  assert.deepEqual(lockedSource.displays, []);
+  await assert.rejects(app.call('session.html', 'capture-source', lockedSession, '1'), /不允许/);
+  await app.control('disconnect', lockedSession);
+
+  // Unlocked displayId ('') exposes all displays and allows switching between monitors.
+  const current = (await app.control('snapshot')).settings;
+  await app.control('save-settings', { ...current, displayId: '' });
+  const unlockedSession = randomUUID();
+  app.fromPeer('session-request', { sessionId: unlockedSession, inputPolicyVersion: 1 });
+  const unlockedSource = await app.call('session.html', 'capture-source', unlockedSession);
+  assert.equal(unlockedSource.displays.length, 2);
+  const switched = await app.call('session.html', 'capture-source', unlockedSession, '2');
+  assert.equal(switched.id, 'source-2');
+  assert.equal(switched.displayId, '2');
+});
+
+test('authenticated clock-skewed peer messages report clock error while forged expired packets are ignored', async t => {
+  const app = await desktop(t);
+  await app.pair();
+  const viewerSession = await app.control('connect', app.peer.id);
+  const forged = app.sealSkewed('session-accept', { sessionId: viewerSession.sessionId }, -180000);
+  forged.signature = Buffer.alloc(64, 1).toString('base64');
+  app.fromPeerRaw(forged);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await app.control('snapshot')).session?.sessionId, viewerSession.sessionId, 'forged expired packet must not stop session');
+
+  app.fromPeerRaw(app.sealSkewed('session-accept', { sessionId: viewerSession.sessionId }, -180000));
+  await new Promise(resolve => setImmediate(resolve));
+  const state = await app.control('snapshot');
+  assert.equal(state.session, null);
+  assert.match(state.lastSession.reason, /系统时间/);
 });

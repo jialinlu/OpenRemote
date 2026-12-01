@@ -2,7 +2,7 @@
 const { spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const readline = require('node:readline');
-const KEY = /^(Key[A-Z]|Digit[0-9]|F([1-9]|1[0-9]|2[0-4])|Arrow(Up|Down|Left|Right)|Shift(Left|Right)|Control(Left|Right)|Alt(Left|Right)|Meta(Left|Right)|Enter|NumpadEnter|Escape|Backspace|Tab|Space|CapsLock|Delete|Insert|Home|End|PageUp|PageDown|Backquote|Minus|Equal|BracketLeft|BracketRight|Backslash|Semicolon|Quote|Comma|Period|Slash|Numpad[0-9]|Numpad(Add|Subtract|Multiply|Divide|Decimal)|NumLock|ScrollLock|Pause|PrintScreen)$/;
+const KEY = /^(Key[A-Z]|Digit[0-9]|F([1-9]|1[0-9]|2[0-4])|Arrow(Up|Down|Left|Right)|Shift(Left|Right)|Control(Left|Right)|Alt(Left|Right)|Meta(Left|Right)|Enter|NumpadEnter|Escape|Backspace|Tab|Space|CapsLock|Delete|Insert|Home|End|PageUp|PageDown|Backquote|Minus|Equal|BracketLeft|BracketRight|Backslash|IntlBackslash|Semicolon|Quote|Comma|Period|Slash|Numpad[0-9]|Numpad(Add|Subtract|Multiply|Divide|Decimal|Equal)|NumLock|ScrollLock|Pause|PrintScreen|ContextMenu)$/;
 function encodeInput(event, bounds, convert = p => p) {
   if (!event || typeof event !== 'object') throw new Error('Invalid input');
   const { type } = event;
@@ -10,7 +10,13 @@ function encodeInput(event, bounds, convert = p => p) {
   if (type === 'move') {
     if (![event.x, event.y].every(n => Number.isFinite(n) && n >= 0 && n <= 1)) throw new Error('Invalid position');
     if (!bounds || ![bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite) || bounds.width < 1 || bounds.height < 1) throw new Error('Missing display');
-    const p = convert({ x: Math.round(bounds.x + event.x * (bounds.width - 1)), y: Math.round(bounds.y + event.y * (bounds.height - 1)) });
+    const scale = Number.isFinite(bounds.scaleFactor) && bounds.scaleFactor > 1 ? Math.min(8, bounds.scaleFactor) : 1;
+    const step = 1 / scale;
+    const snap = value => Number((Math.round(value * scale) / scale).toFixed(4));
+    const p = convert({
+      x: snap(bounds.x + event.x * Math.max(0, bounds.width - step)),
+      y: snap(bounds.y + event.y * Math.max(0, bounds.height - step)),
+    });
     return `move\t${p.x}\t${p.y}`;
   }
   if (type === 'button') {
@@ -35,10 +41,12 @@ function encodeInput(event, bounds, convert = p => p) {
 class NativeInput extends EventEmitter {
   constructor(binary, convert) {
     super(); this.binary = binary; this.convert = convert; this.trusted = false; this.child = null; this.error = '';
-    this.pingsSent = 0; this.pongsReceived = 0;
+    this.pingsSent = 0; this.pongsReceived = 0; this.stopped = false; this.restarts = 0; this.restartTimer = null;
   }
   start() {
     if (this.child) return;
+    this.stopped = false;
+    clearTimeout(this.restartTimer);
     this.error = '';
     const child = spawn(this.binary, [], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child = child;
@@ -48,7 +56,10 @@ class NativeInput extends EventEmitter {
       try { const event = JSON.parse(line); const trusted = this.trusted, error = this.error;
         if (this.child !== child) return;
         if ('trusted' in event) this.trusted = event.trusted === true;
-        if (event.type === 'pong') this.emit('pong', child, ++this.pongsReceived);
+        if (event.type === 'pong') {
+          if (this.trusted) { this.restarts = 0; if (this.error) this.error = ''; }
+          this.emit('pong', child, ++this.pongsReceived);
+        }
         if (event.type === 'error') this.error = String(event.message).slice(0, 240);
         if (trusted !== this.trusted || error !== this.error) this.emit('status'); } catch {}
     });
@@ -57,8 +68,17 @@ class NativeInput extends EventEmitter {
     const ended = error => {
       if (this.child !== child) return;
       this.child = null; this.trusted = false;
-      this.error = error ? '输入组件启动失败，请重新安装完整的 OpenRemote 安装包。' : '输入组件已停止，请重新启动应用。';
-      clearInterval(this.heartbeat); this.emit('status');
+      clearInterval(this.heartbeat);
+      if (this.stopped) return;
+      if (!error && this.restarts < 5) {
+        const delay = Math.min(10000, 500 * 2 ** this.restarts++);
+        this.error = '输入组件意外退出，正在自动恢复…';
+        this.restartTimer = setTimeout(() => { if (!this.stopped && !this.child) this.start(); }, delay);
+        this.restartTimer.unref?.();
+      } else {
+        this.error = error ? '输入组件启动失败，请重新安装完整的 OpenRemote 安装包。' : '输入组件已停止，请重新启动应用。';
+      }
+      this.emit('status');
     };
     child.on('error', ended); child.on('exit', () => ended());
     this.heartbeat = setInterval(() => this.write('ping'), 2500); this.heartbeat.unref();
@@ -100,6 +120,6 @@ class NativeInput extends EventEmitter {
       this.write('ping');
     });
   }
-  stop() { clearInterval(this.heartbeat); this.release(); this.write('quit'); this.child?.stdin.end(); }
+  stop() { this.stopped = true; clearTimeout(this.restartTimer); clearInterval(this.heartbeat); this.release(); this.write('quit'); this.child?.stdin.end(); }
 }
-module.exports = { NativeInput, encodeInput };
+module.exports = { NativeInput, encodeInput, KEY };

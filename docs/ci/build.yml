@@ -35,15 +35,21 @@ jobs:
           architecture: ${{ matrix.arch }}
           cache: npm
       - run: npm ci
+      - name: Verify syntax and file checksums (macOS)
+        if: runner.os == 'macOS'
+        run: npm run check && shasum -a 256 -c SHA256SUMS
+      - name: Verify syntax (Windows)
+        if: runner.os == 'Windows'
+        run: npm run check
       - name: Download and verify pinned connection helper
         run: node scripts/prepare-tunnel.mjs
-      - name: Build native helper (macOS)
-        if: runner.os == 'macOS'
-        run: npm run build:native
-      - name: Build native helper (Windows)
+      - name: Configure MSVC toolchain (Windows)
         if: runner.os == 'Windows'
-        shell: cmd
-        run: 'call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" && npm run build:native'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build native helper
+        run: npm run build:native
       - run: npm test
       - run: npm run pack -- ${{ matrix.flags }}
       - uses: actions/upload-artifact@v4

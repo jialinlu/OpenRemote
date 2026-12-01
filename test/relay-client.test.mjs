@@ -203,3 +203,17 @@ test('client rejects insecure URLs and oversized outgoing frames', { timeout: 20
   assert.throws(() => client.send({ huge: 'x'.repeat(256 * 1024) }), /过大/);
   assert.equal(client.status, 'ready');
 });
+
+test('session-replaced stops automatic reconnect to prevent live duplicate ping-pong', { timeout: 2000 }, async t => {
+  let connections = 0;
+  let activeSocket;
+  const { url } = await fakeServer(t, socket => { connections++; activeSocket = socket; authenticate(socket); });
+  const client = createClient(t);
+  await ready(client, url);
+  const displaced = once(client, 'message');
+  activeSocket.send(JSON.stringify({ type: 'error', code: 'session-replaced', message: 'Replaced' }));
+  assert.equal((await displaced)[0].code, 'session-replaced');
+  await delay(80);
+  assert.equal(client.status, 'disconnected');
+  assert.equal(connections, 1);
+});

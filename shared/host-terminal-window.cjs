@@ -8,14 +8,17 @@ const keyNames = {
   Delete: 'Delete', Insert: 'Insert', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown',
   ArrowLeft: 'Left', ArrowRight: 'Right', ArrowUp: 'Up', ArrowDown: 'Down', Space: 'Space',
   BracketLeft: '[', BracketRight: ']', Backslash: '\\', Minus: '-', Equal: '=', Slash: '/',
+  Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Backquote: '`',
+  NumpadAdd: '+', NumpadSubtract: '-', NumpadMultiply: '*', NumpadDivide: '/', NumpadDecimal: '.',
 };
 const modifiers = {ControlLeft:'control', ControlRight:'control', ShiftLeft:'shift', ShiftRight:'shift',
   AltLeft:'alt', AltRight:'alt', MetaLeft:'meta', MetaRight:'meta'};
 
 class HostTerminalWindow {
-  constructor({BrowserWindow, appDir, peerName, onReady, onEnd}) {
+  constructor({BrowserWindow, appDir, peerName, onReady, onFocus, onEnd}) {
     this.peerName = peerName;
     this.onReady = onReady;
+    this.onFocus = onFocus;
     this.onEnd = onEnd;
     this.keys = new Set();
     this.queue = [];
@@ -34,7 +37,8 @@ class HostTerminalWindow {
     window.on('closed', () => this.end('机主已关闭共享终端。'));
     window.on('hide', () => { if (this.pty && !window.isVisible()) this.end('本机已隐藏终端，共享已结束。'); });
     window.on('minimize', () => this.end('本机已最小化终端，共享已结束。'));
-    window.on('blur', () => this.release());
+    window.on('focus', () => { if (!this.closed) this.onFocus?.(true); });
+    window.on('blur', () => { this.release(); if (!this.closed) this.onFocus?.(false); });
     window.loadFile(path.join(appDir,'host-terminal.html')).catch(() => this.end('无法打开本机终端。'));
   }
   isCaller(event) {
@@ -47,6 +51,7 @@ class HostTerminalWindow {
     if (!this.window.isVisible()) throw new Error('终端窗口未显示。');
     try {
       this.pty = createLocalTerminal({cols,rows,onData:text => this.output(text), onExit:() => this.end('本机命令行已退出。')});
+      this.onFocus?.(this.window.isFocused());
       this.onReady();
       return {peerName:this.peerName};
     } catch (error) { this.end('无法启动本机命令行，请检查终端组件。'); throw error; }
@@ -93,9 +98,13 @@ class HostTerminalWindow {
         else this.keys.delete(event.code);
         return;
       }
-      const keyCode = Object.hasOwn(keyNames,event.code) ? keyNames[event.code] : /^(Key[A-Z]|Digit[0-9])$/.test(event.code)
+      const keyCode = Object.hasOwn(keyNames,event.code) ? keyNames[event.code] : /^(Key[A-Z]|Digit[0-9]|Numpad[0-9])$/.test(event.code)
         ? event.code.at(-1) : /^F([1-9]|1[0-2])$/.test(event.code) ? event.code : undefined;
       const held = [...new Set([...this.keys].map(key => modifiers[key]))];
+      if (keyCode === 'V' && held.length === 1 && held[0] === 'control') {
+        if (event.state === 'down') this.pty.write('\x16');
+        return;
+      }
       // System shortcuts and clipboard accelerators belong to the machine at the keyboard.
       if (!keyCode || held.includes('meta') || (held.includes('control') && keyCode === 'V') ||
         (keyCode === 'Insert' && (held.includes('control') || held.includes('shift')))) return;

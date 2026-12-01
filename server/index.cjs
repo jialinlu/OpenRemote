@@ -2,20 +2,49 @@
 
 const http = require('node:http');
 const crypto = require('node:crypto');
+const { isIP } = require('node:net');
 const { WebSocketServer, WebSocket } = require('ws');
 const {
   validatePublicIdentity, verifyAuth, validateEnvelope, MAX_MESSAGE_BYTES, ID_PATTERN,
 } = require('../shared/protocol.cjs');
+
+function normalizeIp(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  const v4Mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(trimmed);
+  const candidate = v4Mapped ? v4Mapped[1] : trimmed;
+  return isIP(candidate) ? candidate : '';
+}
+
+function clientIp(req, trustProxy) {
+  const remote = normalizeIp(req.socket?.remoteAddress) || 'unknown';
+  if (!trustProxy) return remote;
+  for (const header of ['cf-connecting-ip', 'x-real-ip']) {
+    const raw = req.headers[header];
+    const direct = normalizeIp(Array.isArray(raw) ? raw[0] : raw);
+    if (direct) return direct;
+  }
+  const forwarded = req.headers['x-forwarded-for'];
+  const list = typeof forwarded === 'string' ? forwarded.split(',') : Array.isArray(forwarded) ? forwarded : [];
+  for (let i = list.length - 1; i >= 0; i--) {
+    const hop = normalizeIp(list[i]);
+    if (hop) return hop;
+  }
+  return remote;
+}
 
 function createRelayServer(options = {}) {
   const host = options.host ?? process.env.HOST ?? '127.0.0.1';
   const port = options.port ?? Number(process.env.PORT ?? 8787);
   const maxConnections = options.maxConnections ?? 128;
   const maxConnectionsPerIp = options.maxConnectionsPerIp ?? 16;
+  const maxPendingConnections = options.maxPendingConnections ?? Math.min(48, maxConnections);
+  const trustProxy = options.trustProxy ?? process.env.TRUST_PROXY === '1';
   const authTimeoutMs = options.authTimeoutMs ?? 10_000;
   const heartbeatMs = options.heartbeatMs ?? 30_000;
   const clients = new Map();
   const connectionsByIp = new Map();
+  let pendingConnections = 0;
   let closing = false;
   const httpServer = http.createServer((req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -32,13 +61,14 @@ function createRelayServer(options = {}) {
   httpServer.requestTimeout = 15_000;
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES + 4096, perMessageDeflate: false });
   httpServer.on('upgrade', (req, socket, head) => {
-    const ip = req.socket.remoteAddress || 'unknown';
-    // X-Forwarded-For is deliberately not trusted: the proxy must rate-limit too.
-    if (closing || wss.clients.size >= maxConnections || (connectionsByIp.get(ip) || 0) >= maxConnectionsPerIp) {
+    const ip = clientIp(req, trustProxy);
+    if (closing || wss.clients.size >= maxConnections || pendingConnections >= maxPendingConnections ||
+        (connectionsByIp.get(ip) || 0) >= maxConnectionsPerIp) {
       socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
+    req.resolvedClientIp = ip;
     wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
   });
 
@@ -56,8 +86,9 @@ function createRelayServer(options = {}) {
   }
 
   wss.on('connection', (ws, req) => {
-    const ip = req.socket.remoteAddress || 'unknown';
+    const ip = req.resolvedClientIp || clientIp(req, trustProxy);
     connectionsByIp.set(ip, (connectionsByIp.get(ip) || 0) + 1);
+    pendingConnections++;
     let identity = null;
     let challenge = crypto.randomBytes(32).toString('base64url');
     let authenticated = false;
@@ -73,6 +104,7 @@ function createRelayServer(options = {}) {
     ws.on('error', () => { /* close event owns cleanup */ });
     ws.on('close', () => {
       clearTimeout(deadline);
+      if (!authenticated && pendingConnections > 0) pendingConnections--;
       const count = (connectionsByIp.get(ip) || 1) - 1;
       if (count) connectionsByIp.set(ip, count); else connectionsByIp.delete(ip);
       if (identity && clients.get(identity.id) === ws) clients.delete(identity.id);
@@ -104,13 +136,15 @@ function createRelayServer(options = {}) {
             ws.close(1008, 'Authentication failed');
             return;
           }
-          if (clients.has(message.identity.id)) {
-            error(ws, 'device-online', 'This device already has an active relay connection');
-            ws.close(1008, 'Device already online');
-            return;
+          const existing = clients.get(message.identity.id);
+          if (existing && existing !== ws) {
+            clients.delete(message.identity.id);
+            error(existing, 'session-replaced', 'This device reconnected from a newer session');
+            existing.close(1008, 'Session replaced');
           }
           identity = message.identity;
           authenticated = true;
+          if (pendingConnections > 0) pendingConnections--;
           challenge = null;
           clearTimeout(deadline);
           clients.set(identity.id, ws);

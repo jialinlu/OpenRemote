@@ -151,6 +151,19 @@ function peerRow(id) {
     catch (error) { checkbox.checked = !!state.peers.find(peer => peer.id === id)?.allowControl; throw error; }
   }, feedback));
   label.append(checkbox, document.createTextNode('允许此设备控制本机'));
+  const accessLabel = node('label', 'peer-access-label', '访问范围');
+  const accessSelect = node('select', 'peer-access-select');
+  accessSelect.setAttribute('aria-describedby', name.id);
+  accessSelect.append(
+    new Option('允许直接连接桌面', 'unattended'),
+    new Option('连接桌面需本机确认', 'confirm'),
+    new Option('仅允许申请远程终端', 'terminal-only'),
+  );
+  accessSelect.addEventListener('change', () => run(async () => {
+    try { await api.peerDesktopAccess(id, accessSelect.value); }
+    catch (error) { accessSelect.value = state.peers.find(peer => peer.id === id)?.desktopAccess || 'unattended'; throw error; }
+  }, feedback));
+  accessLabel.append(accessSelect);
   const revoke = button('解除配对', 'text-button remove-peer', async () => {
     if (confirm('解除与「' + name.textContent + '」的配对？下次连接需要重新配对。')) await api.revoke(id);
   }, feedback);
@@ -158,7 +171,7 @@ function peerRow(id) {
   ssh.setAttribute('aria-haspopup', 'dialog');
   ssh.setAttribute('aria-controls', 'ssh-dialog');
   ssh.setAttribute('aria-describedby', name.id);
-  details.append(number, label, ssh, revoke);
+  details.append(number, label, accessLabel, ssh, revoke);
   const last = node('p', 'recent-result');
   const recovery = node('div', 'device-recovery');
   recovery.append(reason, repair);
@@ -171,6 +184,8 @@ function peerRow(id) {
     write(status, online === true ? '在线' : online === false ? '离线' : '状态未知');
     status.classList.toggle('online', online === true);
     checkbox.checked = peer.allowControl;
+    accessSelect.value = peer.desktopAccess || 'unattended';
+    accessSelect.disabled = !peer.allowControl;
     connect.disabled = terminal.disabled = connectDisabled(peer);
     const pendingKind = connecting?.id === id && connecting.kind;
     write(connect, pendingKind === 'desktop' ? '正在连接…' : '连接桌面');

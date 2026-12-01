@@ -7,11 +7,18 @@ function dimensions(cols, rows) {
   return { cols: Math.max(2, Math.min(500, cols)), rows: Math.max(1, Math.min(200, rows)) };
 }
 
-function shellEnvironment() {
+function shellEnvironment(platform = process.platform, sourceEnv = process.env) {
   // The shell needs an ordinary user environment, not the Electron process's tokens or debugger flags.
   const env = {};
   const allowed = /^(?:HOME|USER|LOGNAME|PATH|SHELL|LANG|LC_[A-Z_]+|TMPDIR|TMP|TEMP|SystemRoot|WINDIR|COMSPEC|USERPROFILE|USERNAME|USERDOMAIN|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|ProgramFiles(?:\(x86\))?|ProgramW6432|ProgramData|PATHEXT|PSModulePath)$/i;
-  for (const [key, value] of Object.entries(process.env)) if (allowed.test(key)) env[key] = value;
+  for (const [key, value] of Object.entries(sourceEnv)) if (allowed.test(key)) env[key] = value;
+  if (platform === 'darwin') {
+    const entries = (env.PATH || '').split(':').filter(Boolean);
+    for (const extra of ['/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin', '/usr/local/sbin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']) {
+      if (!entries.includes(extra)) entries.push(extra);
+    }
+    env.PATH = entries.join(':');
+  }
   env.TERM = 'xterm-256color';
   return env;
 }
@@ -26,7 +33,8 @@ function createLocalTerminal({ onData, onExit, cols, rows }) {
   const pty = windows && __dirname.split(path.sep).includes('app.asar')
     ? require(path.join(process.resourcesPath, 'app.asar.unpacked', 'node_modules', 'node-pty')) : require('node-pty');
   const shell = windows ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : '/bin/zsh';
-  const terminal = pty.spawn(shell, windows ? ['-NoLogo', '-NoProfile'] : ['-f', '-i'], {
+  const macArgs = process.env.OPENREMOTE_NO_RCS === '1' ? ['-f', '-i'] : ['-l', '-i'];
+  const terminal = pty.spawn(shell, windows ? ['-NoLogo', '-NoProfile'] : macArgs, {
     ...size, cwd: os.homedir(), name: 'xterm-256color', env: shellEnvironment(),
   });
   let closed = false;
@@ -59,4 +67,4 @@ function createLocalTerminal({ onData, onExit, cols, rows }) {
   };
 }
 
-module.exports = { createLocalTerminal };
+module.exports = { createLocalTerminal, shellEnvironment };

@@ -33,14 +33,17 @@ let quickConnect, tray, backgroundWakeLock, pairBusy = false, shutdownStarted = 
 let sshOpening = false;
 let localStats = null, remoteStats = null, lastStatsSentAt = 0, diagnosticTimer;
 const DEFAULT_ICE = [{ urls: 'stun:stun.l.google.com:19302' }];
+const DESKTOP_ACCESS_MODES = ['unattended', 'confirm', 'terminal-only'];
+const MAX_PAIR_REPLAY = 256;
 const gate = new SessionPolicy();
-const pendingIncoming = new Map(), pendingOutgoing = new Map(), replay = new Map(), online = new Map();
+const pendingIncoming = new Map(), pendingOutgoing = new Map(), replay = new Map(), pairReplay = new Map(), online = new Map();
+let consentKind = null;
 const APP_URL = pathToFileURL(path.join(__dirname, 'index.html')).href;
 
 const REMOTE_URL = pathToFileURL(path.join(__dirname, 'session.html')).href;
 const SHARING_URL = pathToFileURL(path.join(__dirname, 'sharing.html')).href;
 const REMOTE_ONLY = new Set(['session-start', 'signal']);
-const REMOTE_METHODS = new Set(['snapshot', 'session-ready', 'disconnect', 'session-failed', 'signal', 'capture-source', 'input', 'session-connected', 'session-alive', 'session-stats', 'toggle-fullscreen']);
+const REMOTE_METHODS = new Set(['snapshot', 'session-ready', 'disconnect', 'session-failed', 'signal', 'capture-source', 'input', 'session-connected', 'session-alive', 'session-stats', 'toggle-fullscreen', 'read-clipboard']);
 const failureReasons = new Map([
   ['source-missing', '所选显示器已断开，请在被控端重新选择共享屏幕。'],
   ['capture-permission', '无法采集所选屏幕，请检查被控端屏幕录制权限。'],
@@ -98,7 +101,8 @@ function showSharingIndicator(active) {
   const bounds = screen.getPrimaryDisplay().workArea;
   const indicator = sharingWin = new BrowserWindow({
     width: 430, height: 176, useContentSize: true,
-    x: Math.max(bounds.x, bounds.x + bounds.width - 450), y: bounds.y + 15,
+    x: Math.max(bounds.x, bounds.x + bounds.width - 450),
+    y: Math.max(bounds.y + 15, bounds.y + bounds.height - 192),
     show: false, resizable: false, maximizable: false, fullscreenable: false,
     alwaysOnTop: true, autoHideMenuBar: true, title: 'OpenRemote · 本机正在共享',
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true },
@@ -137,9 +141,13 @@ function self() { return protocol.publicIdentity(data.identity, data.settings.na
 function permissions() {
   return { screen: process.platform === 'darwin' ? systemPreferences.getMediaAccessStatus('screen') : 'granted', input: native?.trusted === true, inputError: native?.error || '', platform: process.platform };
 }
+function peerDesktopAccess(peer) {
+  return DESKTOP_ACCESS_MODES.includes(peer?.desktopAccess) ? peer.desktopAccess : 'unattended';
+}
 function peerStates() {
   return data.peers.map(peer => ({
     id: peer.id, name: peer.name, allowControl: peer.allowControl === true,
+    desktopAccess: peerDesktopAccess(peer),
     online: relayState.status === 'ready' ? online.get(peer.id) ?? null : null,
   }));
 }
@@ -231,12 +239,21 @@ function sshProfileKey(peerId) {
   if (!peerFor(peerId)) throw new Error('设备已解除配对，请从设备页的「SSH 终端」直接连接。');
   return peerId;
 }
-function cancelTerminalRequest(id) {
+function cancelConsentRequest(id, kind) {
   const ticket = consent.pending;
-  if (ticket?.peerId === id) consent.cancel(id, ticket.sessionId);
+  if (ticket?.peerId === id && (!kind || consentKind === kind)) {
+    consentKind = null;
+    consent.cancel(id, ticket.sessionId);
+  }
+}
+function openPairEnvelope(peer, envelope) {
+  const now = Date.now();
+  for (const [entry, expiry] of pairReplay) if (expiry < now) pairReplay.delete(entry);
+  if (pairReplay.size >= MAX_PAIR_REPLAY) throw new Error('Pairing replay cache full');
+  return protocol.open(data.identity, peer, envelope, pairReplay);
 }
 function forgetPeer(id) {
-  cancelTerminalRequest(id);
+  cancelConsentRequest(id);
   const peers = data.peers, profiles = data.sshProfiles;
   data.peers = peers.filter(peer => peer.id !== id);
   if (profiles && Object.hasOwn(profiles, id)) {
@@ -260,7 +277,7 @@ function closeIncoming(code) {
   for (const request of pendingIncoming.values()) {
     try { send(request.peer, 'pair-denied', {code, pairNonce:request.pairNonce}); } catch {}
   }
-  pendingIncoming.clear(); pairingUntil = 0; pairingCode.close();
+  pendingIncoming.clear(); pairReplay.clear(); pairingUntil = 0; pairingCode.close();
 }
 function pauseHosting(sessionId) {
   if (gate.active?.role !== 'host' || gate.active.sessionId !== sessionId) throw new Error('被控会话已结束。');
@@ -275,6 +292,7 @@ function pauseHosting(sessionId) {
   }
 }
 function stopSession(reason = '会话已断开。', notify = true) {
+  consentKind = null;
   consent.clear();
   const current = gate.end();
   const terminal = hostTerminal; hostTerminal = undefined;
@@ -296,35 +314,50 @@ function stopSession(reason = '会话已断开。', notify = true) {
   changed();
 }
 function startSession(peer, sessionId, role, inputPolicyVersion, kind = 'desktop') {
-  if (consent.pending) throw new Error('本机正在确认远程终端请求。');
+  if (consent.pending) throw new Error('本机正在确认远程访问请求。');
   const active = gate.begin({ peer, sessionId, role, kind, hostEnabled: data.settings.hostEnabled, inputPolicyVersion });
   try {
     if (role === 'host') showSharingIndicator(active);
     createRemoteWindow(active);
     if (role === 'host' && kind === 'terminal') {
       active.terminalAccepted = true;
+      active.terminalFocused = true;
       hostTerminal = new HostTerminalWindow({ BrowserWindow, appDir: __dirname, peerName: peer.name,
         onReady: () => { if (gate.active === active) emit('session-start', { ...active, settings: data.settings }); },
+        onFocus: focused => { if (gate.active === active && active.terminalFocused !== focused) { active.terminalFocused = focused; changed(); } },
         onEnd: reason => { if (gate.active === active) stopSession(reason); },
       });
     }
   } catch (error) { stopSession('无法打开会话窗口。', false); throw error; }
   wakeLock = powerSaveBlocker.start('prevent-display-sleep');
   sessionTimer = setTimeout(() => stopSession(kind === 'terminal' && role === 'viewer' && !active.terminalAccepted
-    ? '等待机主确认已超时。请确认对方在线，并已升级至 0.3.5 或更高版本。' : '连接超时，请检查双方网络及 TURN 配置。'), 45000);
+    ? '等待机主确认已超时。请确认对方在线，并已升级至 0.3.5 或更高版本。' : '连接超时，请检查双方网络、对方确认状态及 TURN 配置。'), 45000);
   changed(); return active;
 }
 function newRelayClient() {
   return new RelayClient(data.identity, self(), { resolveProxy: url => session.defaultSession.resolveProxy(url.replace(/^ws:/, 'http:').replace(/^wss:/, 'https:')) });
 }
 function useRelay(client) {
+  consentKind = null;
   consent.clear();
   const old = relay; relay = client; old?.close(); online.clear();
   relayState = {status: client.status, message: ''};
-  client.on('status', state => { if (client !== relay) return; relayState = state; if (state.status !== 'ready') { online.clear(); consent.clear(); } changed(); });
+  client.on('status', state => { if (client !== relay) return; relayState = state; if (state.status !== 'ready') { online.clear(); consentKind = null; consent.clear(); } changed(); });
   const probe = () => { if (client === relay) for (const peer of data.peers) client.send({ type: 'probe', to: peer.id }); };
   client.on('ready', probe);
-  client.on('message', message => { if (client === relay) receive(message).catch(() => emit('notice', '已忽略未通过身份验证或格式检查的消息。')); });
+  client.on('message', message => {
+    if (client !== relay) return;
+    receive(message).catch(error => {
+      if (error?.code === 'BRIDGEDESK_EXPIRED') {
+        if (gate.active && !gate.active.connected && message?.envelope?.from === gate.active.peerId) {
+          stopSession('两台电脑系统时间相差超过 2 分钟，请校准系统时间后重试。', false);
+        }
+        emit('notice', '收到已过期的加密消息，请检查两台电脑系统时间是否相差超过 2 分钟。');
+        return;
+      }
+      emit('notice', '已忽略未通过身份验证或格式检查的消息。');
+    });
+  });
   if (client.status === 'ready') probe();
 }
 function relayConnect() {
@@ -354,39 +387,51 @@ async function useInvitationRelay(relayUrl, peerId, stillRequested) {
     if (candidate !== relay) candidate.close();
   }
 }
-async function requestHostTerminal(peer, payload) {
+async function requestHostConsent(peer, payload, kind) {
   const {sessionId} = payload;
+  const isTerminal = kind === 'terminal';
   const permitted = () => !quitting && !locked && !suspended && powerMonitor.getSystemIdleState(1) !== 'locked' &&
-    !gate.active && data.settings.hostEnabled && peerFor(peer.id) === peer && peer.allowControl === true;
-  if (!permitted()) throw new Error('本机暂不能共享终端，请检查设备授权、锁屏和会话状态。');
+    !gate.active && data.settings.hostEnabled && peerFor(peer.id) === peer && peer.allowControl === true &&
+    (isTerminal || (peerDesktopAccess(peer) !== 'terminal-only' && native.trusted && permissions().screen !== 'denied'));
+  if (!permitted()) {
+    if (!isTerminal && peerDesktopAccess(peer) === 'terminal-only') throw new Error('机主仅允许此设备申请远程终端，未开放完整桌面访问。');
+    if (!isTerminal && !native.trusted) throw new Error('被控端输入权限或组件尚未就绪。');
+    if (!isTerminal && permissions().screen === 'denied') throw new Error('被控端尚未授予屏幕录制权限。');
+    throw new Error(isTerminal ? '本机暂不能共享终端，请检查设备授权、锁屏和会话状态。' : '本机暂不能共享桌面，请检查设备授权、锁屏和会话状态。');
+  }
   const pending = consent.pending;
   if (pending?.peerId === peer.id && pending.sessionId === sessionId) return;
   const ticket = consent.begin(peer.id, sessionId);
-  if (!ticket) throw new Error('本机正在处理其他请求，或终端会话编号无效。');
+  if (!ticket) throw new Error('本机正在处理其他请求，或会话编号无效。');
+  consentKind = kind;
   try {
     showWindow();
-    const {response} = await dialog.showMessageBox(win, {
+    const {response} = await dialog.showMessageBox(win, isTerminal ? {
       type:'question', title:'远程终端请求', message:`允许「${peer.name}」操作这台电脑的命令行？`,
-      detail:`已配对设备 ${deviceNumber(peer.id)} 请求打开一个双方可见的终端。命令以你当前账户的权限执行。你可以切换到仅观看，或关闭终端结束共享。
-
-本次确认在 30 秒后过期。`,
+      detail:`已配对设备 ${deviceNumber(peer.id)} 请求打开一个双方可见的终端。命令以你当前账户的权限执行。你可以切换到仅观看，或关闭终端结束共享。\n\n本次确认在 30 秒后过期。`,
       buttons:['拒绝', '允许本次终端'], defaultId:0, cancelId:0, noLink:true, signal:ticket.signal,
+    } : {
+      type:'question', title:'远程桌面请求', message:`允许「${peer.name}」查看并控制本机桌面？`,
+      detail:`已配对设备 ${deviceNumber(peer.id)} 请求连接本机桌面。连接后你可以随时切换为仅观看或立即断开。\n\n本次确认在 30 秒后过期。`,
+      buttons:['拒绝', '允许本次桌面'], defaultId:0, cancelId:0, noLink:true, signal:ticket.signal,
     });
     if (!consent.consume(ticket)) return;
-    if (response !== 1) throw new Error('机主已拒绝本次远程终端请求。');
-    if (!permitted()) throw new Error('终端授权已失效。');
-    startSession(peer, sessionId, 'host', payload.inputPolicyVersion, 'terminal');
+    consentKind = null;
+    if (response !== 1) throw new Error(isTerminal ? '机主已拒绝本次远程终端请求。' : '机主已拒绝本次远程桌面请求。');
+    if (!permitted()) throw new Error(isTerminal ? '终端授权已失效。' : '桌面授权已失效。');
+    const active = startSession(peer, sessionId, 'host', payload.inputPolicyVersion, kind);
+    if (!isTerminal) emit('session-start', { ...active, settings: data.settings });
   } catch (error) { if (!ticket.signal.aborted) throw error; }
-  finally { if (consent.isCurrent(ticket)) consent.clear(); }
+  finally { if (consent.isCurrent(ticket)) { consentKind = null; consent.clear(); } }
 }
 async function receive(message) {
-  if (message.type === 'presence') { if (peerFor(message.id)) { online.set(message.id, message.online === true); if (message.online === false) cancelTerminalRequest(message.id); changed(); } return; }
+  if (message.type === 'presence') { if (peerFor(message.id)) { online.set(message.id, message.online === true); if (message.online === false) cancelConsentRequest(message.id); changed(); } return; }
   if (message.type === 'error') {
     if (message.code === 'peer-offline' && message.to) {
       if (peerFor(message.to)) online.set(message.to, false);
       if (gate.active?.peerId === message.to && !gate.active.connected) stopSession('远端设备不在线。', false);
     }
-    const messages = { 'peer-offline': '远端设备不在线，请确认另一台电脑已启动并连接相同服务。', 'device-online': '同一设备身份已在其他实例登录，请关闭重复实例。', 'rate-limit': '消息过于频繁，正在等待重连。' };
+    const messages = { 'peer-offline': '远端设备不在线，请确认另一台电脑已启动并连接相同服务。', 'device-online': '同一设备身份已在其他实例登录，请关闭重复实例。', 'session-replaced': '同一设备身份已在其他实例连接，本实例已停止自动重连。', 'rate-limit': '消息过于频繁，正在等待重连。' };
     const pending = pendingOutgoing.get(message.to);
     if (pending?.status === 'waiting' && message.code === 'peer-offline') { pending.status = 'failed'; pending.reason = messages['peer-offline']; }
     emit('notice', messages[message.code] || '协调服务拒绝了请求。'); changed(); return;
@@ -397,16 +442,19 @@ async function receive(message) {
   if (envelope.type === 'pair-cancel') {
     const request = pendingIncoming.get(envelope.from);
     if (!request) return;
-    const {payload} = protocol.open(data.identity, request.peer, envelope, replay);
+    const {payload} = openPairEnvelope(request.peer, envelope);
     if (payload.pairNonce === request.pairNonce) { pendingIncoming.delete(envelope.from); changed(); }
     return;
   }
   if (envelope.type === 'pair-request') {
     if (!peer && (pairingUntil <= Date.now() || gate.active || (pendingIncoming.size >= 4 && !pendingIncoming.has(envelope.from)))) return;
     const temporaryPeer = peer || { id: envelope.from, publicKey: envelope.publicKey, boxPublicKey: envelope.boxPublicKey, name: '待配对设备' };
-    const { payload } = protocol.open(data.identity, temporaryPeer, envelope, replay);
+    const { payload } = peer ? protocol.open(data.identity, peer, envelope, replay) : openPairEnvelope(temporaryPeer, envelope);
     protocol.validatePublicIdentity(payload.peer);
-    if (payload.peer.id !== temporaryPeer.id || payload.peer.publicKey !== temporaryPeer.publicKey || payload.peer.boxPublicKey !== temporaryPeer.boxPublicKey || typeof payload.pairNonce !== 'string' || !/^[a-f0-9-]{36}$/.test(payload.pairNonce)) return;
+    if (payload.peer.id !== temporaryPeer.id || payload.peer.publicKey !== temporaryPeer.publicKey || payload.peer.boxPublicKey !== temporaryPeer.boxPublicKey || typeof payload.pairNonce !== 'string' || !/^[a-f0-9-]{36}$/.test(payload.pairNonce)) {
+      if (!peer) pairingCode.verify('');
+      return;
+    }
     if (peer?.pairReceipt?.nonce === payload.pairNonce && peer.pairReceipt.expires > Date.now()) { send(peer, 'pair-accepted', {pairNonce: payload.pairNonce}); return; }
     if (pairingUntil <= Date.now() || gate.active || (pendingIncoming.size >= 4 && !pendingIncoming.has(envelope.from))) {
       send(temporaryPeer, 'pair-denied', {code:'closed', pairNonce:payload.pairNonce}); return;
@@ -420,7 +468,7 @@ async function receive(message) {
   }
   if (!peer && envelope.type === 'pair-denied') {
     const pending = pendingOutgoing.get(envelope.from); if (pending?.status !== 'waiting' || pending.expires <= Date.now()) return;
-    const {payload} = protocol.open(data.identity, pending.peer, envelope, replay);
+    const {payload} = openPairEnvelope(pending.peer, envelope);
     if (payload.pairNonce !== undefined && payload.pairNonce !== pending.pairNonce) return;
     pending.status = 'denied';
     pending.reason = payload.code === 'declined' ? '对方已拒绝本次配对请求。' : payload.code === 'closed' ? '对方已关闭配对，请重新索取配对码。' : '配对码无效或已过期，请核对后重试。';
@@ -429,12 +477,12 @@ async function receive(message) {
   if (!peer && envelope.type === 'pair-accepted') {
     const pending = pendingOutgoing.get(envelope.from);
     if (pending?.status !== 'waiting' || pending.expires <= Date.now()) return;
-    const { payload } = protocol.open(data.identity, pending.peer, envelope, replay);
+    const { payload } = openPairEnvelope(pending.peer, envelope);
     if (payload.pairNonce !== pending.pairNonce) return;
     if (data.peers.length >= 32) { pending.status = 'failed'; pending.reason = '设备数量已达上限。'; changed(); return; }
     // Grant only the pinned identity from the invitation, never a replacement from the network.
     const originalPeers = data.peers;
-    data.peers = [...originalPeers, { ...pending.peer, allowControl: true }];
+    data.peers = [...originalPeers, { ...pending.peer, allowControl: true, desktopAccess: 'unattended' }];
     try { persist(); } catch (error) { data.peers = originalPeers; pending.status = 'failed'; pending.reason = '本机未能保存配对，请检查可用空间后重试。'; changed(); return; }
     pendingOutgoing.delete(envelope.from); pendingIncoming.delete(envelope.from);
     online.set(envelope.from, true); emit('notice', '配对成功。双方已互相授权，可随时撤销。'); changed(); return;
@@ -449,19 +497,27 @@ async function receive(message) {
   }
   if (type === 'terminal-request') {
     if (gate.matches(peer.id, payload.sessionId)) return;
-    try { await requestHostTerminal(peer, payload); }
+    try { await requestHostConsent(peer, payload, 'terminal'); }
     catch (error) { if (peerFor(peer.id) === peer) send(peer, 'session-rejected', {sessionId:payload.sessionId, reason:error.message}); }
     return;
   }
-  if (type === 'session-end' && consent.cancel(peer.id, payload.sessionId)) return;
+  if (type === 'session-end' && consent.cancel(peer.id, payload.sessionId)) { consentKind = null; return; }
   if (type === 'session-request') {
+    if (gate.matches(peer.id, payload.sessionId)) return;
     try {
       if (locked || suspended || powerMonitor.getSystemIdleState(1) === 'locked') throw new Error('被控电脑已锁屏或休眠，请先在本机解锁。');
+      if (!data.settings.hostEnabled || peer.allowControl !== true) throw new Error('此设备未获准控制本机。');
+      const access = peerDesktopAccess(peer);
+      if (access === 'terminal-only') throw new Error('机主仅允许此设备申请远程终端，未开放完整桌面访问。');
       if (!native.trusted) throw new Error('被控端输入权限或组件尚未就绪。');
       if (permissions().screen === 'denied') throw new Error('被控端尚未授予屏幕录制权限。');
+      if (access === 'confirm') {
+        await requestHostConsent(peer, payload, 'desktop');
+        return;
+      }
       const active = startSession(peer, payload.sessionId, 'host', payload.inputPolicyVersion);
       emit('session-start', { ...active, settings: data.settings });
-    } catch (error) { send(peer, 'session-rejected', { sessionId: payload.sessionId, reason: error.message }); }
+    } catch (error) { if (peerFor(peer.id) === peer) send(peer, 'session-rejected', { sessionId: payload.sessionId, reason: error.message }); }
     return;
   }
   if (!gate.matches(peer.id, payload.sessionId)) return;
@@ -575,7 +631,7 @@ function setupIpc() {
     if (next.connectionMode !== data.settings.connectionMode) throw new Error('请使用启动或停止连接服务、导入连接文件来切换连接方式。');
     if (next.connectionMode === 'quick-host' && next.relayUrl !== data.settings.relayUrl) throw new Error('临时连接服务的地址由软件自动管理。');
     const reconnect = next.relayUrl !== data.settings.relayUrl || next.name !== data.settings.name;
-    if (!next.hostEnabled || reconnect) consent.clear();
+    if (!next.hostEnabled || reconnect) { consentKind = null; consent.clear(); }
     data.settings = next; persist();
     if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: next.autoLaunch });
     syncBackgroundWakeLock();
@@ -655,7 +711,7 @@ function setupIpc() {
     const existing = peerFor(id);
     if (!existing && data.peers.length >= 32) throw new Error('设备数量已达上限。');
     const originalPeers = data.peers;
-    const savedPeer = { ...pending.peer, allowControl: existing ? existing.allowControl === true : true, pairReceipt: { nonce: pending.pairNonce, expires: Date.now() + 300000 } };
+    const savedPeer = { ...pending.peer, allowControl: existing ? existing.allowControl === true : true, desktopAccess: existing ? peerDesktopAccess(existing) : 'unattended', pairReceipt: { nonce: pending.pairNonce, expires: Date.now() + 300000 } };
     data.peers = [...originalPeers.filter(p => p.id !== id), savedPeer];
     try { persist(); } catch (error) { data.peers = originalPeers; throw error; }
     try { send(pending.peer, 'pair-accepted', { pairNonce: pending.pairNonce }); }
@@ -681,7 +737,7 @@ function setupIpc() {
       try { persist(); } catch (error) { peer.allowControl = previous; throw error; }
     } else {
       peer.allowControl = false;
-      cancelTerminalRequest(id);
+      cancelConsentRequest(id);
       if (gate.active?.peerId === id && gate.active.role === 'host') stopSession('本机已关闭此设备的控制权限。');
       try { persist(); } catch {
         changed();
@@ -689,6 +745,36 @@ function setupIpc() {
       }
     }
     changed();
+  });
+  bind('peer-desktop-access', (id, mode) => {
+    const peer = peerFor(id); if (!peer) throw new Error('设备未配对。');
+    if (!DESKTOP_ACCESS_MODES.includes(mode)) throw new Error('桌面访问策略无效。');
+    const previous = peerDesktopAccess(peer);
+    peer.desktopAccess = mode;
+    if (mode === 'terminal-only') {
+      cancelConsentRequest(id, 'desktop');
+      if (gate.active?.peerId === id && gate.active.role === 'host' && gate.active.kind === 'desktop') {
+        stopSession('本机已收回此设备的桌面访问权限。');
+      }
+      try { persist(); } catch {
+        changed();
+        throw new Error('本次运行已限制此设备的桌面访问，但设置保存失败。请检查磁盘空间并在重启前重试。');
+      }
+    } else {
+      if (mode === 'confirm') cancelConsentRequest(id, 'desktop');
+      try { persist(); } catch (error) { peer.desktopAccess = previous; throw error; }
+    }
+    changed();
+  });
+  bind('read-clipboard', () => {
+    if (!gate.active || gate.active.role !== 'viewer') throw new Error('当前不在控制会话中。');
+    const text = clipboard.readText();
+    if (!text) return '';
+    if (text.includes('\0')) throw new Error('剪贴板含有空字符，请移除后再粘贴。');
+    if (Buffer.byteLength(text, 'utf8') > 16384 || JSON.stringify(text).length > 23000) {
+      throw new Error('剪贴板文本过长，请分段粘贴，每次最多 16 KiB。');
+    }
+    return text;
   });
   function requestSession(id, kind) {
     const peer = peerFor(id); if (!peer) throw new Error('设备未配对。');
@@ -709,7 +795,7 @@ function setupIpc() {
       if (gate.active !== active || active.inputRevision !== revision) throw new Error('共享权限已变化。');
     }
     if (gate.setViewOnly(sessionId, viewOnly)) {
-      if (viewOnly) { if (active.kind === 'terminal') hostTerminal.release(); else native.release(); }
+      if (viewOnly) { if (active.kind === 'terminal') hostTerminal?.release(); else native.release(); }
       changed();
     }
     return sharingState();
@@ -721,21 +807,36 @@ function setupIpc() {
     if (!payload || typeof payload !== 'object' || JSON.stringify(payload).length > 100000) throw new Error('无效消息。');
     send(peerFor(gate.active.peerId), type, { ...payload, sessionId });
   });
-  bind('capture-source', async sessionId => {
+  bind('capture-source', async (sessionId, requestedDisplayId) => {
     if (!gate.active || gate.active.sessionId !== sessionId || gate.active.role !== 'host') throw new Error('没有已授权的被控会话。');
     if (gate.active.kind === 'terminal') {
       if (!hostTerminal) throw new Error('本机终端已关闭。');
       return hostTerminal.source(remoteWin.webContents);
     }
     const displays = screen.getAllDisplays();
-    const display = data.settings.displayId ? displays.find(d => String(d.id) === data.settings.displayId) : screen.getPrimaryDisplay();
+    const switchable = !data.settings.displayId;
+    if (requestedDisplayId !== undefined && (!switchable || gate.active.viewOnly || typeof requestedDisplayId !== 'string')) {
+      throw new Error('当前会话不允许远端切换显示器。');
+    }
+    const chosenId = requestedDisplayId || data.settings.displayId;
+    const display = chosenId ? displays.find(d => String(d.id) === chosenId) : screen.getPrimaryDisplay();
     if (!display) throw new Error('[source-missing] ' + failureReasons.get('source-missing'));
     gate.active.displayId = display.id;
     const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
-    const source = sources.find(s => s.display_id === String(display.id));
+    const source = sources.find(s => s.display_id === String(display.id)) ||
+      (!chosenId && displays.length === 1 && sources.length === 1 ? sources[0] : null);
     if (!source) throw new Error('[capture-permission] ' + failureReasons.get('capture-permission'));
     if (!gate.active || gate.active.sessionId !== sessionId) throw new Error('会话已结束。');
-    return { id: source.id, width: Math.round(display.size.width * display.scaleFactor), height: Math.round(display.size.height * display.scaleFactor) };
+    const availableDisplays = switchable && displays.length > 1
+      ? displays.map((d, index) => ({ id: String(d.id), label: d.label || `显示器 ${index + 1}`, width: d.size.width, height: d.size.height, primary: d.id === screen.getPrimaryDisplay().id }))
+      : [];
+    return {
+      id: source.id,
+      displayId: String(display.id),
+      displays: availableDisplays,
+      width: Math.round(display.size.width * display.scaleFactor),
+      height: Math.round(display.size.height * display.scaleFactor),
+    };
   });
   bind('session-connected', (sessionId, connected = true) => {
     if (gate.active?.sessionId !== sessionId) return;
@@ -759,7 +860,14 @@ function setupIpc() {
     if (gate.active.kind === 'terminal') return hostTerminal?.input(event);
     const display = screen.getAllDisplays().find(d => d.id === gate.active.displayId);
     if (!display) { stopSession('被控显示器已断开。'); return; }
-    native.inject(event, display.bounds);
+    const scale = Number.isFinite(display.scaleFactor) && display.scaleFactor > 0 ? display.scaleFactor : 1;
+    const bounds = process.platform === 'win32'
+      ? (typeof screen.dipToScreenRect === 'function'
+          ? screen.dipToScreenRect(null, display.bounds)
+          : { x: Math.round(display.bounds.x * scale), y: Math.round(display.bounds.y * scale),
+              width: Math.round(display.bounds.width * scale), height: Math.round(display.bounds.height * scale) })
+      : { ...display.bounds, scaleFactor: scale };
+    native.inject(event, bounds);
   });
 }
 
@@ -782,7 +890,7 @@ else {
       changed();
     });
     const binary = app.isPackaged ? path.join(process.resourcesPath, 'native', `input-helper${process.platform === 'win32' ? '.exe' : ''}`) : path.join(__dirname, '..', 'native', 'bin', `input-helper${process.platform === 'win32' ? '.exe' : ''}`);
-    native = new NativeInput(binary, point => process.platform === 'win32' ? screen.dipToScreenPoint(point) : point);
+    native = new NativeInput(binary);
     native.on('status', () => { if (data) changed(); }); native.start();
     Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'OpenRemote', submenu: [{ role: 'about' }, { label: '立即断开远程会话', accelerator: 'CommandOrControl+Shift+Escape', click: () => stopSession('本机已紧急断开。') }, { type: 'separator' }, { role: 'quit' }] }]));
     win = new BrowserWindow({ width: 1240, height: 850, minWidth: 900, minHeight: 650, backgroundColor: '#fafafa', title: 'OpenRemote', webPreferences: { preload: path.join(__dirname, 'preload.cjs'), sandbox: true, contextIsolation: true, nodeIntegration: false, webSecurity: true, backgroundThrottling: false, spellcheck: false } });

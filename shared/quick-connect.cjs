@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const https = require('node:https');
 const { createRelayServer } = require('../server/index.cjs');
-const { createProxyAgent } = require('./proxy-agent.cjs');
+const { createProxyAgent, resolveProxyUrl } = require('./proxy-agent.cjs');
 
 async function verifyRelayEndpoint(relayUrl, { resolveProxy, signal }) {
   const url = new URL(relayUrl.replace(/^wss:/, 'https:')); url.pathname = '/health';
@@ -60,11 +60,17 @@ class QuickConnect extends EventEmitter {
       await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 });
       await fs.writeFile(path.join(this.dataDir, 'cloudflared.yaml'), '{}\n', { mode: 0o600 });
       if (!this.current(generation)) throw new Error('连接服务已停止。');
-      const relay = this.relayFactory({ host: '127.0.0.1', port: 0, maxConnections: 16, maxConnectionsPerIp: 16 });
+      const relay = this.relayFactory({ host: '127.0.0.1', port: 0, maxConnections: 32, maxConnectionsPerIp: 16, trustProxy: true });
       this.relay = relay;
       const address = await relay.listen();
       if (!this.current(generation)) throw new Error('连接服务已停止。');
       this.localRelayUrl = `ws://127.0.0.1:${address.port}/`;
+      this.proxyHref = '';
+      if (this.resolveProxy) {
+        const proxy = await resolveProxyUrl('https://trycloudflare.com/', { resolveProxy: this.resolveProxy, timeoutMs: 6000 }).catch(() => undefined);
+        if (proxy) this.proxyHref = proxy.origin;
+      }
+      if (!this.current(generation)) throw new Error('连接服务已停止。');
       await this.launch(generation);
       return this.state;
     } catch (error) {
@@ -86,6 +92,11 @@ class QuickConnect extends EventEmitter {
       // A personal named-tunnel token from the parent shell must not silently
       // turn this explicit no-account operation into a different tunnel.
       for (const key of Object.keys(env)) if (/^(TUNNEL_|CLOUDFLARED_|CF_ACCESS_)/.test(key)) delete env[key];
+      if (this.proxyHref) {
+        env.HTTPS_PROXY = env.HTTP_PROXY = this.proxyHref;
+        delete env.https_proxy;
+        delete env.http_proxy;
+      }
       let child;
       try { child = this.spawnProcess(this.binaryPath, ['tunnel', '--config', path.join(this.dataDir, 'cloudflared.yaml'), '--no-autoupdate', '--protocol', 'http2', '--edge-ip-version', '4', '--url', this.localRelayUrl.replace(/^ws:/, 'http:'), '--metrics', '127.0.0.1:0'], { windowsHide: true, env, stdio: ['ignore', 'pipe', 'pipe'] }); }
       catch (error) { reject(error); return; }

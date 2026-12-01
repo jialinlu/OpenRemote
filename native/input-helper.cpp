@@ -37,13 +37,13 @@ static void error(const char* message) {
   emit(std::string("{\"type\":\"error\",\"message\":\"") + message + "\"}");
 }
 
-struct Key { unsigned code; bool extended = false; };
+struct Key { unsigned code; bool extended = false; bool noop = false; bool virtualKey = false; };
 static const std::map<std::string, Key>& keys() {
 #ifdef __APPLE__
   static const std::map<std::string, Key> table = {
     {"KeyA",{0}},{"KeyS",{1}},{"KeyD",{2}},{"KeyF",{3}},{"KeyH",{4}},
     {"KeyG",{5}},{"KeyZ",{6}},{"KeyX",{7}},{"KeyC",{8}},{"KeyV",{9}},
-    {"KeyB",{11}},{"KeyQ",{12}},{"KeyW",{13}},{"KeyE",{14}},{"KeyR",{15}},
+    {"IntlBackslash",{10}},{"KeyB",{11}},{"KeyQ",{12}},{"KeyW",{13}},{"KeyE",{14}},{"KeyR",{15}},
     {"KeyY",{16}},{"KeyT",{17}},{"Digit1",{18}},{"Digit2",{19}},{"Digit3",{20}},
     {"Digit4",{21}},{"Digit6",{22}},{"Digit5",{23}},{"Equal",{24}},{"Digit9",{25}},
     {"Digit7",{26}},{"Minus",{27}},{"Digit8",{28}},{"Digit0",{29}},{"BracketRight",{30}},
@@ -54,17 +54,19 @@ static const std::map<std::string, Key>& keys() {
     {"Backquote",{50}},{"Backspace",{51}},{"Escape",{53}},{"MetaRight",{54}},
     {"MetaLeft",{55}},{"ShiftLeft",{56}},{"CapsLock",{57}},{"AltLeft",{58}},
     {"ControlLeft",{59}},{"ShiftRight",{60}},{"AltRight",{61}},{"ControlRight",{62}},
-    {"NumpadDecimal",{65}},{"NumpadMultiply",{67}},{"NumpadAdd",{69}},
+    {"F17",{64}},{"NumpadDecimal",{65}},{"NumpadMultiply",{67}},{"NumpadAdd",{69}},
     {"NumLock",{71}},{"NumpadDivide",{75}},{"NumpadEnter",{76}},{"NumpadSubtract",{78}},
-    {"NumpadEqual",{81}},{"Numpad0",{82}},{"Numpad1",{83}},{"Numpad2",{84}},
-    {"Numpad3",{85}},{"Numpad4",{86}},{"Numpad5",{87}},{"Numpad6",{88}},
-    {"Numpad7",{89}},{"Numpad8",{91}},{"Numpad9",{92}},
+    {"F18",{79}},{"F19",{80}},{"NumpadEqual",{81}},{"Numpad0",{82}},{"Numpad1",{83}},
+    {"Numpad2",{84}},{"Numpad3",{85}},{"Numpad4",{86}},{"Numpad5",{87}},{"Numpad6",{88}},
+    {"Numpad7",{89}},{"F20",{90}},{"Numpad8",{91}},{"Numpad9",{92}},
     {"F5",{96}},{"F6",{97}},{"F7",{98}},{"F3",{99}},{"F8",{100}},
-    {"F9",{101}},{"F11",{103}},{"F13",{105}},{"F16",{106}},{"F14",{107}},
-    {"F10",{109}},{"F12",{111}},{"F15",{113}},{"Home",{115}},{"PageUp",{116}},
-    {"Delete",{117}},{"F4",{118}},{"End",{119}},{"F2",{120}},{"PageDown",{121}},
-    {"F1",{122}},{"ArrowLeft",{123}},{"ArrowRight",{124}},{"ArrowDown",{125}},
-    {"ArrowUp",{126}}
+    {"F9",{101}},{"F11",{103}},{"F13",{105}},{"PrintScreen",{105}},{"F16",{106}},
+    {"F14",{107}},{"ScrollLock",{107}},{"F10",{109}},{"ContextMenu",{110}},
+    {"F12",{111}},{"F15",{113}},{"Pause",{113}},{"Insert",{114}},{"Home",{115}},
+    {"PageUp",{116}},{"Delete",{117}},{"F4",{118}},{"End",{119}},{"F2",{120}},
+    {"PageDown",{121}},{"F1",{122}},{"ArrowLeft",{123}},{"ArrowRight",{124}},
+    {"ArrowDown",{125}},{"ArrowUp",{126}},
+    {"F21",{0,false,true}},{"F22",{0,false,true}},{"F23",{0,false,true}},{"F24",{0,false,true}}
   };
 #else
   // IBM PC set-1 scan codes encode physical key position, independent of layout.
@@ -91,6 +93,10 @@ static const std::map<std::string, Key>& keys() {
     {"Numpad4",{0x4b}},{"Numpad5",{0x4c}},{"Numpad6",{0x4d}},{"NumpadAdd",{0x4e}},
     {"Numpad1",{0x4f}},{"Numpad2",{0x50}},{"Numpad3",{0x51}},{"Numpad0",{0x52}},
     {"NumpadDecimal",{0x53}},{"IntlBackslash",{0x56}},{"F11",{0x57}},{"F12",{0x58}},
+    {"NumpadEqual",{0x59}},{"F13",{0x64}},{"F14",{0x65}},{"F15",{0x66}},
+    {"F16",{0x67}},{"F17",{0x68}},{"F18",{0x69}},{"F19",{0x6a}},{"F20",{0x6b}},
+    {"F21",{0x6c}},{"F22",{0x6d}},{"F23",{0x6e}},{"F24",{0x76}},
+    {"Pause",{VK_PAUSE,false,false,true}},
     {"NumpadEnter",{0x1c,true}},{"ControlRight",{0x1d,true}},
     {"NumpadDivide",{0x35,true}},{"PrintScreen",{0x37,true}},{"AltRight",{0x38,true}},
     {"Home",{0x47,true}},{"ArrowUp",{0x48,true}},{"PageUp",{0x49,true}},
@@ -238,9 +244,10 @@ public:
     if (!down && !heldKeys.count(name)) return;
     const bool repeated = down && heldKeys.count(name);
     if (down) heldKeys.insert(name); else heldKeys.erase(name);
-    if (dryRun) return;
     const auto code = keys().at(name);
+    if (dryRun || code.noop) return;
 #ifdef __APPLE__
+    (void)code.virtualKey;
     auto event = CGEventCreateKeyboardEvent(source, static_cast<CGKeyCode>(code.code), down);
     if (event) CGEventSetIntegerValueField(event, kCGKeyboardEventAutorepeat, repeated ? 1 : 0);
     post(event);
@@ -248,8 +255,13 @@ public:
     (void)repeated;
     INPUT event{};
     event.type = INPUT_KEYBOARD;
-    event.ki.wScan = static_cast<WORD>(code.code);
-    event.ki.dwFlags = KEYEVENTF_SCANCODE | (down ? 0 : KEYEVENTF_KEYUP) | (code.extended ? KEYEVENTF_EXTENDEDKEY : 0);
+    if (code.virtualKey) {
+      event.ki.wVk = static_cast<WORD>(code.code);
+      event.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
+    } else {
+      event.ki.wScan = static_cast<WORD>(code.code);
+      event.ki.dwFlags = KEYEVENTF_SCANCODE | (down ? 0 : KEYEVENTF_KEYUP) | (code.extended ? KEYEVENTF_EXTENDEDKEY : 0);
+    }
     post(event);
 #endif
   }
@@ -276,7 +288,11 @@ public:
 #endif
   }
   void text(const std::vector<uint16_t>& value) {
-    release();
+    // Release command/control/alt modifiers so Unicode text never triggers shortcuts,
+    // while keeping active mouse drags and cursor tracking intact.
+    for (const char* modifier : {"ControlLeft", "ControlRight", "AltLeft", "AltRight", "MetaLeft", "MetaRight"}) {
+      if (heldKeys.count(modifier)) key(modifier, false);
+    }
     if (dryRun) return;
 #ifdef __APPLE__
     // Keep each event small and never split a UTF-16 surrogate pair.
@@ -285,8 +301,11 @@ public:
       if (offset + count < value.size() && value[offset + count - 1] >= 0xd800 && value[offset + count - 1] <= 0xdbff) --count;
       for (const bool down : {true, false}) {
         auto event = CGEventCreateKeyboardEvent(source, 0, down);
-        if (event) CGEventKeyboardSetUnicodeString(event, count, value.data() + offset);
-        post(event);
+        if (!event) { error("Failed to create OS input event"); continue; }
+        CGEventSetFlags(event, 0);
+        CGEventKeyboardSetUnicodeString(event, count, value.data() + offset);
+        CGEventPost(kCGHIDEventTap, event);
+        CFRelease(event);
       }
       offset += count;
     }

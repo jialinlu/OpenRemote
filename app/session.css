@@ -14,11 +14,11 @@ body.remote-shell {
   font: 14px/1.45 var(--or-font, "Segoe UI", "PingFang SC", sans-serif);
 }
 h1, h2, p, dl, dd { margin: 0; }
-button, input, textarea, summary { font: inherit; }
+button, input, select, textarea, summary { font: inherit; }
 button, summary, .control-switch { user-select: none; }
-button, summary { cursor: pointer; }
-button:disabled, input:disabled, .control-switch:has(input:disabled) { cursor: default; }
-.remote-shell :is(button, input, summary):focus-visible { outline: 2px solid var(--or-focus, #fff); outline-offset: 2px; }
+button, select, summary { cursor: pointer; }
+button:disabled, input:disabled, select:disabled, .control-switch:has(input:disabled) { cursor: default; }
+.remote-shell :is(button, input, select, summary):focus-visible { outline: 2px solid var(--or-focus, #fff); outline-offset: 2px; }
 
 .remote-toolbar {
   flex: none;
@@ -137,8 +137,20 @@ button:disabled, input:disabled, .control-switch:has(input:disabled) { cursor: d
   font-weight: 600;
   line-height: 20px;
 }
-.remote-actions button:hover:not(:disabled), .remote-actions button:active:not(:disabled) { background: var(--or-hover, #414141); }
-.remote-actions button:disabled { opacity: .45; }
+.remote-actions button:hover:not(:disabled), .remote-actions button:active:not(:disabled),
+#display-select:hover:not(:disabled) { background: var(--or-hover, #414141); }
+.remote-actions button:disabled, #display-select:disabled { opacity: .45; }
+#display-select {
+  min-height: 34px;
+  max-width: 190px;
+  padding: 5px 10px;
+  border: 1px solid var(--or-stroke, #646464);
+  border-radius: var(--or-radius, 4px);
+  background: var(--or-subtle, #303030);
+  color: var(--or-text, #fff);
+  font-size: 13px;
+}
+#paste-clipboard::before { display: none; }
 #fullscreen { --glyph: url("icons/full_screen_maximize_20_regular.svg"); }
 #fullscreen[aria-pressed="true"] { --glyph: url("icons/full_screen_minimize_20_regular.svg"); }
 .remote-actions #disconnect { --glyph: url("icons/plug_disconnected_20_regular.svg"); color: var(--or-danger, #f1a5a8); border-color: color-mix(in srgb, var(--or-danger, #f1a5a8) 42%, transparent); background: var(--or-danger-light, #3d2021); }

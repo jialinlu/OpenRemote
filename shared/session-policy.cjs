@@ -6,6 +6,9 @@ class SessionPolicy {
     if (this.active) throw new Error('已有会话，请先断开。');
     if (!peer || !SESSION_ID.test(sessionId) || !['host', 'viewer'].includes(role) || !['desktop', 'terminal'].includes(kind)) throw new Error('无效会话。');
     if (role === 'host' && (!hostEnabled || peer.allowControl !== true)) throw new Error('此设备未获准控制本机。');
+    if (role === 'host' && kind === 'desktop' && peer.desktopAccess === 'terminal-only') {
+      throw new Error('机主仅允许此设备申请远程终端，未开放完整桌面访问。');
+    }
     this.active = { peerId: peer.id, peerName: peer.name, sessionId, role, kind, connected: false, lastAlive: Date.now(),
       viewOnly: false, inputRevision: 0, supportsInputPolicy: inputPolicyVersion === 1 };
     return this.active;

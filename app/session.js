@@ -1,6 +1,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const api = window.bridge;
+const isMacViewer = navigator.platform.startsWith('Mac');
 let state, rtc = null, toastTimer;
 const profiles = {
  balanced:{width:1920,height:1080,fps:30,bitrate:6000000},
@@ -20,8 +21,14 @@ function render(next) {
       updateSessionView();
     }
   }
-  if (rtc?.role === 'host' && next.session?.sessionId === rtc.sessionId &&
-      applyInputPolicy(rtc, next.session)) sendHeartbeat(rtc);
+  if (rtc?.role === 'host' && next.session?.sessionId === rtc.sessionId) {
+    let changedPolicy = applyInputPolicy(rtc, next.session);
+    if (rtc.kind === 'terminal' && typeof next.session.terminalFocused === 'boolean' && next.session.terminalFocused !== rtc.terminalFocused) {
+      rtc.terminalFocused = next.session.terminalFocused;
+      changedPolicy = true;
+    }
+    if (changedPolicy) sendHeartbeat(rtc);
+  }
 }
 $('disconnect').addEventListener('click',()=>run(()=>api.disconnect()));
 function showFullscreenMode(fullscreen) {
@@ -32,6 +39,17 @@ $('fullscreen').addEventListener('click', () => run(async () => showFullscreenMo
 $('control-enabled').addEventListener('change', () => {
   releaseInput();
   updateSessionView();
+});
+$('swap-cmd-ctrl').addEventListener('change', () => releaseInput());
+$('paste-clipboard').addEventListener('click', () => run(async () => {
+  const text = await api.readClipboard();
+  if (!text) return toast('本机剪贴板中没有可粘贴的文本。');
+  if (sendInput({ type: 'text', text })) $('keyboard-input').focus({ preventScroll: true });
+}));
+$('display-select').addEventListener('change', () => {
+  if (!rtc || rtc.role !== 'viewer' || rtc.channel?.readyState !== 'open') return;
+  releaseInput();
+  rtc.channel.send(JSON.stringify({ type: 'select-display', displayId: $('display-select').value }));
 });
 function showSessionIdentity(session) {
   const terminal = session.kind === 'terminal';
@@ -53,8 +71,16 @@ function updateSessionView(s = rtc) {
   const control = $('control-enabled');
   control.disabled = !ready || s.viewOnly;
   const controlling = ready && !s.viewOnly && control.checked;
+  const hostTerminalUnfocused = terminal && controlling && s.terminalFocused === false;
   $('viewport').classList.toggle('remote-pointer', !!controlling && !terminal);
   $('keyboard-input').disabled = !controlling;
+  $('paste-clipboard').hidden = !viewer;
+  $('paste-clipboard').disabled = !controlling || hostTerminalUnfocused;
+  $('swap-cmd-wrap').hidden = !viewer || terminal || !isMacViewer;
+  $('swap-cmd-ctrl').disabled = !controlling;
+  const showDisplaySelect = viewer && !terminal && Array.isArray(s?.displays) && s.displays.length > 1;
+  $('display-select').hidden = !showDisplaySelect;
+  $('display-select').disabled = !controlling;
   $('fullscreen').disabled = !viewer;
   $('video-placeholder').hidden = !!hasVideo && !s.recovering;
   let mode = 'pending', label = '连接中', status = '正在建立加密连接…';
@@ -66,11 +92,17 @@ function updateSessionView(s = rtc) {
   } else if (!viewer && s.connected) {
     mode = 'sharing'; label = '正在共享'; status = '对方已连接本机' + resource + '。';
   } else if (ready) {
-    mode = controlling ? 'control' : 'read-only';
-    label = controlling ? '可控制' : '只读';
-    if (s.viewOnly) status = '对方仅允许观看，本次输入权限由对方管理。';
-    else if (terminal) status = controlling ? '点击终端可输入或粘贴文本。输入时，机主需将共享终端置于前台。' : '开启终端输入即可操作。';
-    else status = controlling ? '点击画面操作，可直接输入中文。' : '仅观看画面。开启键鼠控制即可操作。';
+    if (hostTerminalUnfocused) {
+      mode = 'reconnecting';
+      label = '待前台';
+      status = '机主当前未聚焦共享终端，远端输入已暂停；机主切回终端窗口后即可继续输入。';
+    } else {
+      mode = controlling ? 'control' : 'read-only';
+      label = controlling ? '可控制' : '只读';
+      if (s.viewOnly) status = '对方仅允许观看，本次输入权限由对方管理。';
+      else if (terminal) status = controlling ? '点击终端可输入或粘贴文本。输入时，机主需将共享终端置于前台。' : '开启终端输入即可操作。';
+      else status = controlling ? '点击画面操作，可直接输入中文。' : '仅观看画面。开启键鼠控制即可操作。';
+    }
   } else if (viewer && hasVideo) {
     status = '已收到画面，正在建立输入通道。';
   } else if (waitingForOwner) {
@@ -99,12 +131,26 @@ function applyInputPolicy(s, policy) {
   updateSessionView();
   return true;
 }
+function syncDisplayOptions(s, displays, activeDisplayId) {
+  if (!Array.isArray(displays)) return;
+  s.displays = displays;
+  s.activeDisplayId = activeDisplayId || '';
+  const select = $('display-select');
+  select.replaceChildren(...displays.map(d => new Option(`${d.label} (${d.width}×${d.height})${d.primary ? ' · 主屏' : ''}`, String(d.id))));
+  if (s.activeDisplayId) select.value = String(s.activeDisplayId);
+  updateSessionView();
+}
 function sendHeartbeat(s) {
   if (s.channel?.readyState !== 'open' || s.channel.bufferedAmount >= 16384) return;
   const message = {type:'heartbeat'};
   if (s.role === 'host') {
     message.viewOnly = s.viewOnly;
     message.inputRevision = s.inputRevision;
+    if (s.kind === 'terminal') message.terminalFocused = s.terminalFocused !== false;
+    if (s.kind === 'desktop' && Array.isArray(s.displays)) {
+      message.displays = s.displays;
+      message.activeDisplayId = s.activeDisplayId || '';
+    }
   }
   s.channel.send(JSON.stringify(message));
 }
@@ -141,6 +187,9 @@ async function startRtc(details) {
   const policy = s.role === 'host' && state?.session?.sessionId === s.sessionId ? state.session : details;
   s.viewOnly = policy.viewOnly === true;
   s.inputRevision = policy.inputRevision ?? 0;
+  s.terminalFocused = policy.terminalFocused !== false;
+  s.displays = [];
+  s.activeDisplayId = '';
   rtc = s;
   showSessionIdentity(s);
   $('control-enabled').checked = !s.viewOnly;
@@ -184,6 +233,7 @@ async function startRtc(details) {
     if (!isCurrent(s)) return;
     const terminal = s.kind === 'terminal';
     if (terminal && (source?.mediaSource !== 'tab' || !source.id)) return fail(s, 'source-missing');
+    if (!terminal) { s.displays = source.displays || []; s.activeDisplayId = source.displayId || ''; }
     const profile = profiles[s.settings.quality];
     let stream;
     try {
@@ -194,7 +244,7 @@ async function startRtc(details) {
     if (!isCurrent(s)) { stream.getTracks().forEach(track => track.stop()); return; }
     s.stream = stream;
     const track = stream.getVideoTracks()[0]; track.contentHint = s.settings.quality === 'smooth' ? 'motion' : 'detail';
-    track.addEventListener('ended', () => fail(s, 'capture-stopped'));
+    track.addEventListener('ended', () => { if (s.stream === stream) fail(s, 'capture-stopped'); });
     pc.addTrack(track, stream);
     // Host runs in a hidden renderer; do not preview our own capture (hall-of-mirrors).
     document.body.classList.add('host-session');
@@ -210,6 +260,34 @@ async function startRtc(details) {
   }, 2000);
   s.statsTimer = setInterval(() => updateStats(s).catch(() => {}), 2000);
 }
+async function switchHostDisplay(s, displayId) {
+  if (!isCurrent(s) || s.role !== 'host' || s.kind !== 'desktop' || s.viewOnly || s.switchingDisplay) return;
+  if (typeof displayId !== 'string' || !displayId || displayId.length > 64) return;
+  s.switchingDisplay = true;
+  try {
+    releaseHost(s);
+    const source = await api.captureSource(s.sessionId, displayId);
+    if (!isCurrent(s)) return;
+    const profile = profiles[s.settings.quality];
+    const nextStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: source.id, maxWidth: Math.min(source.width, profile.width), maxHeight: Math.min(source.height, profile.height), maxFrameRate: profile.fps } } });
+    if (!isCurrent(s)) { nextStream.getTracks().forEach(t => t.stop()); return; }
+    const nextTrack = nextStream.getVideoTracks()[0];
+    nextTrack.contentHint = s.settings.quality === 'smooth' ? 'motion' : 'detail';
+    nextTrack.addEventListener('ended', () => { if (s.stream === nextStream) fail(s, 'capture-stopped'); });
+    const sender = s.pc.getSenders().find(item => item.track?.kind === 'video');
+    if (sender) await sender.replaceTrack(nextTrack);
+    const previousStream = s.stream;
+    s.stream = nextStream;
+    previousStream?.getTracks().forEach(t => t.stop());
+    s.displays = source.displays || [];
+    s.activeDisplayId = source.displayId || '';
+    sendHeartbeat(s);
+  } catch (error) {
+    toast(error.message || '未能切换显示器。');
+  } finally {
+    s.switchingDisplay = false;
+  }
+}
 function attachChannel(s, channel) {
   s.channel = channel;
   channel.onopen = () => { if (!isCurrent(s)) return; s.lastHeartbeat = performance.now(); sendHeartbeat(s); updateSessionView(); };
@@ -221,7 +299,20 @@ function attachChannel(s, channel) {
       const input = JSON.parse(event.data);
       if (input?.type === 'heartbeat') {
         s.lastHeartbeat = performance.now();
-        if (s.role === 'viewer') applyInputPolicy(s, input);
+        if (s.role === 'viewer') {
+          applyInputPolicy(s, input);
+          if (typeof input.terminalFocused === 'boolean' && input.terminalFocused !== s.terminalFocused) {
+            s.terminalFocused = input.terminalFocused;
+            updateSessionView();
+          }
+          if (Array.isArray(input.displays) && (JSON.stringify(input.displays) !== JSON.stringify(s.displays) || input.activeDisplayId !== s.activeDisplayId)) {
+            syncDisplayOptions(s, input.displays, input.activeDisplayId);
+          }
+        }
+        return;
+      }
+      if (input?.type === 'select-display') {
+        if (s.role === 'host' && s.connected && !s.viewOnly) switchHostDisplay(s, input.displayId);
         return;
       }
       if (!input || s.role !== 'host' || !s.connected || s.viewOnly || (input.inputRevision ?? 0) !== s.inputRevision) return;
@@ -266,7 +357,7 @@ async function acceptSignal(message) {
     else if ((type === 'offer' && s.role === 'host') || (type === 'answer' && s.role === 'viewer')) {
       if (payload.description?.type !== type || typeof payload.description.sdp !== 'string' || payload.description.sdp.length > 90000) throw new Error('远端会话描述无效。');
       await s.pc.setRemoteDescription(payload.description);
-      for (const candidate of s.candidates.splice(0)) if (!candidate.usernameFragment || s.pc.remoteDescription.sdp.includes('a=ice-ufrag:' + candidate.usernameFragment)) await s.pc.addIceCandidate(candidate);
+      for (const candidate of s.candidates.splice(0)) if (!candidate.usernameFragment || s.pc.remoteDescription.sdp.includes('a=ice-ufrag:' + candidate.usernameFragment)) await s.pc.addIceCandidate(candidate).catch(() => {});
       if (type === 'offer') {
         await s.pc.setLocalDescription(await s.pc.createAnswer());
         for (const sender of s.pc.getSenders()) if (sender.track?.kind === 'video') {
@@ -280,7 +371,7 @@ async function acceptSignal(message) {
       }
     } else if (type === 'ice') {
       if (!payload.candidate || typeof payload.candidate.candidate !== 'string' || payload.candidate.candidate.length > 4096) throw new Error('ICE 候选无效。');
-      if (s.pc.remoteDescription && (!payload.candidate.usernameFragment || s.pc.remoteDescription.sdp.includes('a=ice-ufrag:' + payload.candidate.usernameFragment))) await s.pc.addIceCandidate(payload.candidate);
+      if (s.pc.remoteDescription && (!payload.candidate.usernameFragment || s.pc.remoteDescription.sdp.includes('a=ice-ufrag:' + payload.candidate.usernameFragment))) await s.pc.addIceCandidate(payload.candidate).catch(() => {});
       else { if (s.candidates.length > 128) throw new Error('ICE 候选过多。'); s.candidates.push(payload.candidate); }
     }
   }).catch(() => fail(s, 'negotiation-failed'));
@@ -378,7 +469,14 @@ $('viewport').addEventListener('wheel', event => {
   event.preventDefault(); const multiplier = event.deltaMode === 1 ? 24 : event.deltaMode === 2 ? 600 : 1;
   sendInput({ type: 'scroll', dx: Math.max(-2000, Math.min(2000, event.deltaX * multiplier)), dy: Math.max(-2000, Math.min(2000, event.deltaY * multiplier)) });
 }, { passive: false });
-const pressedKeys=new Set();
+const pressedKeys = new Map();
+function mapKeyCode(code) {
+  if (rtc?.kind !== 'terminal' && $('swap-cmd-ctrl')?.checked) {
+    if (code === 'MetaLeft') return 'ControlLeft';
+    if (code === 'MetaRight') return 'ControlRight';
+  }
+  return code;
+}
 let composing=false, compositionTail='', tailTimer;
 const keyboard=$('keyboard-input');
 keyboard.addEventListener('compositionstart',()=>{releaseInput();composing=true;});
@@ -427,19 +525,24 @@ for(const type of ['keydown','keyup'])keyboard.addEventListener(type,event=>{
    }
  }
  // Let the local browser produce a paste event for the terminal input.
- if (rtc.kind === 'terminal' && !event.altKey &&
-     ((event.code === 'KeyV' && (event.ctrlKey || event.metaKey)) || (event.code === 'Insert' && event.shiftKey))) return;
+ const localPasteKey = event.code === 'KeyV' && (isMacViewer ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey);
+ if (rtc.kind === 'terminal' && !event.altKey && (localPasteKey || (event.code === 'Insert' && event.shiftKey))) return;
  if(composing||event.isComposing||event.keyCode===229||event.key==='Process'||event.key==='Dead')return;
  if(type==='keyup'){
-  if(pressedKeys.delete(event.code)){event.preventDefault();sendInput({type:'key',code:event.code,state:'up'});}
+  const mapped = pressedKeys.get(event.code);
+  if(mapped){pressedKeys.delete(event.code);event.preventDefault();sendInput({type:'key',code:mapped,state:'up'});}
   return;
  }
- // Printable characters go through the local text/IME input, once. Shortcuts
- // and navigation keys use physical codes; a text key never gets a raw keyup.
- const textKey=event.key.length===1 && ((!event.ctrlKey&&!event.metaKey)||event.getModifierState('AltGraph'));
+ // Printable characters go through the local text/IME input, once. Shortcuts,
+ // Alt combinations, and desktop Space use physical codes; a text key never gets a raw keyup.
+ const swapCmd = rtc.kind !== 'terminal' && $('swap-cmd-ctrl')?.checked && event.metaKey;
+ const desktopSpace = rtc.kind !== 'terminal' && event.code === 'Space';
+ const textKey = !desktopSpace && !swapCmd && event.key.length === 1 &&
+   ((!event.ctrlKey && !event.metaKey && !event.altKey) || event.getModifierState('AltGraph'));
  if(textKey)return;
  if(!event.code)return;
- event.preventDefault(); if(sendInput({type:'key',code:event.code,state:'down'}))pressedKeys.add(event.code);
+ const mappedCode = mapKeyCode(event.code);
+ event.preventDefault(); if(sendInput({type:'key',code:mappedCode,state:'down'}))pressedKeys.set(event.code, mappedCode);
 });
 keyboard.addEventListener('blur',releaseInput);
 $('remote-video').addEventListener('loadeddata', () => updateSessionView());

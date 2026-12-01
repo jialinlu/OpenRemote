@@ -251,3 +251,11 @@ test('QuickConnect forces loopback and ignores inherited named tunnel credential
   assert.ok(call.args.includes('http2')); assert.ok(call.args.includes('127.0.0.1:0'));
   assert.equal(call.options.shell, undefined);
 });
+
+test('QuickConnect injects resolved system HTTP proxy into cloudflared environment', { timeout: 2000 }, async t => {
+  const f = await fixture(t, { resolveProxy: async () => 'PROXY 127.0.0.1:17890; DIRECT' });
+  await startReady(f);
+  const env = f.calls[0].options.env;
+  assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:17890');
+  assert.equal(env.HTTP_PROXY, 'http://127.0.0.1:17890');
+});

@@ -7,6 +7,7 @@ services:
     environment:
       HOST: 0.0.0.0
       PORT: "8787"
+      TRUST_PROXY: "1"
     expose:
       - "8787"
     restart: unless-stopped

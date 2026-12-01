@@ -25,6 +25,10 @@ test('pointer mapping handles negative origins, exact edges and host DPI convers
   });
   assert.deepEqual(converted, { x: -960, y: 340 });
   assert.equal(command, 'move\t-1920\t680');
+  const retina = { x: 0, y: 0, width: 1440, height: 900, scaleFactor: 2 };
+  assert.equal(encodeInput({ type: 'move', x: 1, y: 1 }, retina), 'move\t1439.5\t899.5');
+  const win4k = { x: 0, y: 0, width: 3840, height: 2160 };
+  assert.equal(encodeInput({ type: 'move', x: 1, y: 1 }, win4k), 'move\t3839\t2159');
 });
 
 test('input encoder rejects out-of-frame, non-finite and incomplete geometry', () => {

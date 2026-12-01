@@ -21,10 +21,16 @@
       </div>
     </div>
     <div class="remote-actions">
+      <select id="display-select" aria-label="切换远端显示器" hidden></select>
+      <label class="control-switch" id="swap-cmd-wrap" hidden>
+        <input type="checkbox" id="swap-cmd-ctrl">
+        <span>⌘ 映射 Ctrl</span>
+      </label>
       <label class="control-switch">
         <input type="checkbox" id="control-enabled" aria-describedby="keyboard-hint" checked disabled>
         <span id="control-label">键鼠控制</span>
       </label>
+      <button id="paste-clipboard" type="button" hidden disabled>粘贴文本</button>
       <button id="fullscreen" type="button" aria-pressed="false" disabled>全屏</button>
       <button class="disconnect-remote" id="disconnect" type="button">断开</button>
     </div>

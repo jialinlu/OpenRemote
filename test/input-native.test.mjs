@@ -2,8 +2,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
+const { KEY } = createRequire(import.meta.url)('../shared/input.cjs');
 const binary = fileURLToPath(new URL(`../native/bin/input-helper${process.platform === 'win32' ? '.exe' : ''}`, import.meta.url));
 const skip = !['darwin', 'win32'].includes(process.platform) || !existsSync(binary);
 function run(commands, args = ['--validate-only']) {
@@ -63,4 +65,26 @@ test('Unicode text rejects malformed base64, invalid UTF-8, NUL and over-limit d
   const result = run(bad.map(encoded => `text\t${encoded}\n`).join('') + 'quit\n');
   assert.equal(result.filter(x => x.type === 'error').length, bad.length);
   assert.equal(result.filter(x => x.type === 'accepted').length, 0);
+});
+
+test('every JS-allowed physical key code is accepted by the native input helper', { skip }, () => {
+  const allKeys = [
+    ...Array.from({ length: 26 }, (_, i) => 'Key' + String.fromCharCode(65 + i)),
+    ...Array.from({ length: 10 }, (_, i) => 'Digit' + i),
+    ...Array.from({ length: 24 }, (_, i) => 'F' + (i + 1)),
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+    'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight',
+    'Enter', 'NumpadEnter', 'Escape', 'Backspace', 'Tab', 'Space', 'CapsLock',
+    'Delete', 'Insert', 'Home', 'End', 'PageUp', 'PageDown',
+    'Backquote', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash', 'IntlBackslash',
+    'Semicolon', 'Quote', 'Comma', 'Period', 'Slash',
+    ...Array.from({ length: 10 }, (_, i) => 'Numpad' + i),
+    'NumpadAdd', 'NumpadSubtract', 'NumpadMultiply', 'NumpadDivide', 'NumpadDecimal', 'NumpadEqual',
+    'NumLock', 'ScrollLock', 'Pause', 'PrintScreen', 'ContextMenu',
+  ];
+  for (const code of allKeys) assert.ok(KEY.test(code), `KEY regex must match ${code}`);
+  const script = allKeys.flatMap(code => [`key\t${code}\tdown`, `key\t${code}\tup`]).join('\n') + '\nquit\n';
+  const result = run(script);
+  assert.equal(result.filter(x => x.type === 'error').length, 0);
+  assert.equal(result.filter(x => x.type === 'accepted').length, allKeys.length * 2);
 });

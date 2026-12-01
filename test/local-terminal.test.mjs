@@ -1,9 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createLocalTerminal } from '../shared/local-terminal.cjs';
+import { createLocalTerminal, shellEnvironment } from '../shared/local-terminal.cjs';
 
 const supported = ['darwin', 'win32'].includes(process.platform);
 const options = { cols: 80, rows: 24, onData() {}, onExit() {} };
+
+test('macOS shell environment preserves user PATH while appending standard Homebrew locations', () => {
+  const env = shellEnvironment('darwin', { PATH: '/custom/bin:/usr/bin', SECRET_TOKEN: 'hidden' });
+  assert.equal(env.SECRET_TOKEN, undefined);
+  assert.ok(env.PATH.startsWith('/custom/bin:/usr/bin:'));
+  assert.ok(env.PATH.includes('/opt/homebrew/bin'));
+  assert.ok(env.PATH.includes('/usr/local/bin'));
+});
 
 test('local terminal validates dimensions and callbacks before starting a shell', { skip: !supported }, () => {
   assert.throws(() => createLocalTerminal({ ...options, rows: NaN }), /尺寸/);
