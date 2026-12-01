@@ -370,7 +370,11 @@ async function fillSettings() {
   $('setting-name').value = config.name;
   $('setting-relay').value = config.relayUrl;
   $('setting-quality').value = config.quality;
+  $('setting-codec').value = config.codec || 'auto';
   $('setting-autolaunch').checked = config.autoLaunch;
+  $('setting-shareaudio').checked = !!config.shareAudio;
+  $('setting-prevent-sleep').checked = !!config.preventDisplaySleep;
+  $('setting-allow-locked').checked = !!config.allowWhenLocked;
   $('setting-relay-only').checked = config.relayOnly;
   $('setting-stun').value = config.iceServers.filter(server => server.urls.startsWith('stun:')).map(server => server.urls).join(',');
   const turn = config.iceServers.filter(server => /^turns?:/.test(server.urls));
@@ -611,7 +615,9 @@ $('settings-form').addEventListener('submit', event => {
       iceServers.push({urls, username: $('setting-turn-user').value.trim(), credential: $('setting-turn-password').value});
     }
     const next = await api.saveSettings({ ...state.settings, name: $('setting-name').value, relayUrl: $('setting-relay').value,
-      quality: $('setting-quality').value, displayId: $('setting-display').value, autoLaunch: $('setting-autolaunch').checked,
+      quality: $('setting-quality').value, codec: $('setting-codec').value, displayId: $('setting-display').value,
+      autoLaunch: $('setting-autolaunch').checked, shareAudio: $('setting-shareaudio').checked,
+      preventDisplaySleep: $('setting-prevent-sleep').checked, allowWhenLocked: $('setting-allow-locked').checked,
       relayOnly: $('setting-relay-only').checked, iceServers });
     settingsDirty = false;
     settingsError = '';

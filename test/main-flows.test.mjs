@@ -60,18 +60,28 @@ async function desktop(t, { openSshTerminal = async () => { throw new Error('Une
   }
   const app = Object.assign(new EventEmitter(), {isPackaged:false, requestSingleInstanceLock:()=>true,
     whenReady:()=>Promise.resolve(), getVersion:()=>'test', getPath:()=>folder, setName(){}, setAboutPanelOptions(){}, setPath(){}});
+  const wakeLockModes = [], activeWakeLocks = new Map(), caffeinates = [];
+  let nextWakeId = 1;
+  const powerMonitor = Object.assign(new EventEmitter(), {getSystemIdleState:()=>'active'});
   const electron = {app, BrowserWindow:Window, screen, ipcMain:{handle:(name, fn)=>handlers.set(name, fn)},
     clipboard:{writeText:value=>clipboardWrites.push(value), readText:()=>clipboardText},
     safeStorage:{isEncryptionAvailable:()=>true, encryptString:value=>{ if (saveFailure) throw new Error('test disk failure'); return Buffer.from(value); }},
     Menu:{setApplicationMenu(){}, buildFromTemplate:items=>items}, Tray:class extends EventEmitter {setToolTip(){} setContextMenu(){}},
     nativeImage:{createFromPath:()=>({resize(){}})}, systemPreferences:{getMediaAccessStatus:()=>'granted'},
-    powerMonitor:Object.assign(new EventEmitter(), {getSystemIdleState:()=>'active'}),
-    powerSaveBlocker:{start:()=>1, isStarted:()=>true, stop(){}}, globalShortcut:{register:()=>true},
+    powerMonitor,
+    powerSaveBlocker:{
+      start:mode=>{ const id = nextWakeId++; wakeLockModes.push(mode); activeWakeLocks.set(id, mode); return id; },
+      isStarted:id=>activeWakeLocks.has(id),
+      stop:id=>{ activeWakeLocks.delete(id); },
+    },
+    globalShortcut:{register:()=>true},
+    shell:{openExternal:async()=>{}, openPath:async()=>''},
     dialog:{showMessageBox:async (_parent, options) => options.title === '远程终端请求' ? terminalDialog(options) : options.title === '远程桌面请求' && desktopDialog ? desktopDialog(options) : {response:1}, showErrorBox:(_title, message)=>assert.fail(message)},
-    session:{defaultSession:{setPermissionRequestHandler(){}, setPermissionCheckHandler(){}}},
+    session:{defaultSession:{setPermissionRequestHandler(){}, setPermissionCheckHandler(){}, setDisplayMediaRequestHandler(){}}},
     desktopCapturer:{getSources:async()=>{ captures++; return displays.map(d=>({id:'source-'+d.id, display_id:String(d.id)})); }},
   };
   const replacements = new Map([['electron', electron], ['../shared/relay-client.cjs', {RelayClient:Client}],
+    ['node:child_process', {spawn:(cmd, args)=>{ caffeinates.push([cmd, args]); return {on(){}, unref(){}}; }}],
     ['../shared/host-terminal-window.cjs', {HostTerminalWindow:class {
       constructor(options) { this.options = options; this.inputs = []; terminalWindows.push(this); }
       isCaller() { return false; }
@@ -127,7 +137,7 @@ async function desktop(t, { openSshTerminal = async () => { throw new Error('Une
     finally { Date.now = realNow; }
   }
   return {control, call, pair, fromPeer, fromPeerRaw, sealSkewed, received, peer, clients, availability, screen, clipboardWrites,
-    nativeEvents, acknowledgeRelease:()=>confirmRelease(),
+    nativeEvents, powerMonitor, wakeLockModes, activeWakeLocks, caffeinates, folder, acknowledgeRelease:()=>confirmRelease(),
     remove(display) {displays = displays.filter(d=>d.id !== display); screen.emit('display-removed', {}, {id:display});},
     captureCount:()=>captures, failWrites:()=>{saveFailure = true;}, advance:ms=>{clockOffset += ms;}};
 }
@@ -537,4 +547,72 @@ test('authenticated clock-skewed peer messages report clock error while forged e
   const state = await app.control('snapshot');
   assert.equal(state.session, null);
   assert.match(state.lastSession.reason, /系统时间/);
+});
+
+test('preventDisplaySleep upgrades wake lock and allowWhenLocked scopes lock-screen access to unattended desktops', async t => {
+  const app = await desktop(t);
+  await app.pair();
+  assert.ok([...app.activeWakeLocks.values()].includes('prevent-app-suspension'));
+
+  const initialSettings = (await app.control('snapshot')).settings;
+  await app.control('save-settings', { ...initialSettings, preventDisplaySleep: true });
+  assert.deepEqual([...app.activeWakeLocks.values()], ['prevent-display-sleep']);
+
+  // Default allowWhenLocked=false stops active session on lock-screen and rejects locked requests.
+  const s1 = randomUUID();
+  app.fromPeer('session-request', { sessionId: s1, inputPolicyVersion: 1 });
+  assert.equal((await app.control('snapshot')).session?.sessionId, s1);
+  app.powerMonitor.emit('lock-screen');
+  assert.equal((await app.control('snapshot')).session, null);
+
+  const sBlocked = randomUUID();
+  app.fromPeer('session-request', { sessionId: sBlocked, inputPolicyVersion: 1 });
+  assert.equal((await app.control('snapshot')).session, null);
+  assert.ok(app.received().some(m => m.type === 'session-rejected' && m.payload.sessionId === sBlocked && /锁屏/.test(m.payload.reason)));
+
+  // Enabling allowWhenLocked permits unattended desktop requests when locked and wakes local display.
+  await app.control('save-settings', { ...initialSettings, preventDisplaySleep: true, allowWhenLocked: true });
+  const sLockedOk = randomUUID();
+  app.fromPeer('session-request', { sessionId: sLockedOk, inputPolicyVersion: 1 });
+  assert.equal((await app.control('snapshot')).session?.sessionId, sLockedOk);
+  assert.equal(app.caffeinates.length, 1);
+  // Surviving an additional lock-screen event while unattended:
+  app.powerMonitor.emit('lock-screen');
+  assert.equal((await app.control('snapshot')).session?.sessionId, sLockedOk);
+  await app.control('disconnect', sLockedOk);
+
+  // Confirm-mode peers are still blocked when locked even with allowWhenLocked=true (no prompt visible on lock screen).
+  await app.control('peer-desktop-access', app.peer.id, 'confirm');
+  const sConfirmBlocked = randomUUID();
+  app.fromPeer('session-request', { sessionId: sConfirmBlocked, inputPolicyVersion: 1 });
+  assert.equal((await app.control('snapshot')).session, null);
+  assert.ok(app.received().some(m => m.type === 'session-rejected' && m.payload.sessionId === sConfirmBlocked));
+});
+
+test('two-way clipboard write and file transfer IPC enforce session viewOnly and SHA-256 integrity', async t => {
+  const app = await desktop(t);
+  await app.pair();
+  const sessionId = randomUUID();
+  app.fromPeer('session-request', { sessionId, inputPolicyVersion: 1 });
+  await app.call('session.html', 'session-connected', sessionId, true);
+
+  await app.call('session.html', 'write-clipboard', sessionId, '来自远端的剪贴板文本', 0);
+  assert.equal(app.clipboardWrites.at(-1), '来自远端的剪贴板文本');
+
+  const transferId = randomUUID();
+  const body = Buffer.from('OpenRemote E2E file payload\n');
+  const sha256 = (await import('node:crypto')).createHash('sha256').update(body).digest('hex');
+  await app.call('session.html', 'begin-receive-file', sessionId, { transferId, name: 'test-note.txt', size: body.length });
+  await app.call('session.html', 'write-receive-chunk', sessionId, transferId, body.toString('base64'));
+  const saved = await app.call('session.html', 'finish-receive-file', sessionId, transferId, sha256);
+  assert.equal(saved.savedName, 'test-note.txt');
+  const savedContent = await fs.readFile(path.join(app.folder, 'OpenRemote', 'test-note.txt'), 'utf8');
+  assert.equal(savedContent, 'OpenRemote E2E file payload\n');
+
+  // Switching to viewOnly aborts any in-progress transfer and blocks both clipboard write and new file transfers.
+  const abortedTransfer = randomUUID();
+  await app.call('session.html', 'begin-receive-file', sessionId, { transferId: abortedTransfer, name: 'blocked.txt', size: 10 });
+  await app.call('sharing.html', 'set-session-view-only', sessionId, true);
+  await assert.rejects(app.call('session.html', 'write-clipboard', sessionId, '被拒绝的写入', 1), /未获授权/);
+  await assert.rejects(app.call('session.html', 'write-receive-chunk', sessionId, abortedTransfer, Buffer.from('abc').toString('base64')), /限制文件传输权限/);
 });

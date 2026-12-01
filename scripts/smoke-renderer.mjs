@@ -67,6 +67,11 @@ const pages = {}, inputs = [], connected = new Set(), signals = {}, errors = [],
 const pairActions = [];
 const submittedCodes = [];
 const sshProfiles = new Map(), sshLaunches = [];
+const clipboards = { host: '', viewer: '' };
+const receivedSmokeFiles = [];
+const smokeFileData = Buffer.from('OpenRemote WebRTC DataChannel file transfer smoke payload');
+const smokeFileSha = (await import('node:crypto')).createHash('sha256').update(smokeFileData).digest('hex');
+let smokeChunkRead = false;
 let nextSshRead, nextSshLaunch;
 let terminalApproval;
 let copiedCode;
@@ -177,6 +182,29 @@ async function invoke(side, method, args) {
       return states.viewer.session;
     }
     case 'disconnect': return endSessions();
+    case 'readClipboard': return clipboards[side] || '';
+    case 'writeClipboard': clipboards[side] = args[1]; return true;
+    case 'listLocalDir':
+      return { currentPath: '~', parentPath: null, entries: [{ name: 'demo.txt', kind: 'file', size: smokeFileData.length, relativePath: 'demo.txt' }] };
+    case 'openLocalFile':
+      smokeChunkRead = false;
+      return { transferId: '11111111-2222-4333-8444-555555555555', name: 'demo.txt', size: smokeFileData.length };
+    case 'readFileChunk':
+      if (!smokeChunkRead) {
+        smokeChunkRead = true;
+        return { data: smokeFileData.toString('base64'), offset: 0, bytes: smokeFileData.length, done: true, sha256: smokeFileSha };
+      }
+      return { data: '', offset: smokeFileData.length, bytes: 0, done: true, sha256: smokeFileSha };
+    case 'beginReceiveFile':
+      return { safeName: args[1].name, size: args[1].size };
+    case 'writeReceiveChunk':
+      return { received: Buffer.from(args[2], 'base64').length, size: smokeFileData.length };
+    case 'finishReceiveFile':
+      assert.equal(args[2], smokeFileSha);
+      receivedSmokeFiles.push({ side, sha256: args[2] });
+      return { savedName: 'demo.txt', size: smokeFileData.length };
+    case 'abortFileTransfer':
+      return;
     default: throw new Error(`Unexpected stub call: ${method}`);
   }
 }
@@ -433,7 +461,8 @@ try {
     };
   });
   assert.ok(videoMetrics.decodedFrames >= 10 && videoMetrics.receivedBytes > 0, 'video must be decoded over a real connection');
-  await until(() => sides.every(side => healthReports.some(report => report.side === side && report.route === 'direct' && report.width === 1280 && report.height === 720)), 'sanitized health telemetry from both roles');
+  assert.equal(videoMetrics.codec?.toLowerCase(), 'video/vp9', 'codec preference negotiates VP9 instead of legacy VP8');
+  await until(() => sides.every(side => healthReports.some(report => report.side === side && report.route === 'direct' && report.width === 1280 && report.height === 720 && report.codec === 'VP9')), 'sanitized health telemetry from both roles');
   const point = await pages.viewer.locator('#remote-video').evaluate(video => {
     const rect = video.getBoundingClientRect();
     const scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
@@ -521,6 +550,23 @@ try {
   assert.equal(await pages.viewer.locator('#viewport').evaluate(el=>getComputedStyle(el).cursor),'none','single captured cursor during control');
   await pages.viewer.screenshot({path:path.join(artifacts,'openremote-session.png')});
   assert.ok(inputs.every(e=>e.side==='host'&&e.sessionId==='renderer-smoke-session'));
+
+  // Exercise real WebRTC two-way clipboard sync and 'files' DataChannel download.
+  await pages.viewer.locator('#clipboard-sync').check();
+  clipboards.host = '被控端复制的剪贴板文本';
+  await until(() => clipboards.viewer === '被控端复制的剪贴板文本', 'host-to-viewer clipboard sync');
+  clipboards.viewer = '控制端复制的剪贴板文本';
+  await pages.viewer.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await until(() => clipboards.host === '控制端复制的剪贴板文本', 'viewer-to-host clipboard sync');
+  await pages.viewer.locator('#clipboard-sync').uncheck();
+
+  await until(async () => !(await pages.viewer.locator('#open-files').isDisabled()), 'files data channel open');
+  await pages.viewer.locator('#open-files').click();
+  const filesDialog = pages.viewer.locator('#files-dialog');
+  await filesDialog.getByText('demo.txt').waitFor();
+  await filesDialog.getByRole('button', { name: '下载' }).click();
+  await until(() => receivedSmokeFiles.some(f => f.side === 'viewer' && f.sha256 === smokeFileSha), 'file downloaded over WebRTC DataChannel with SHA-256 check');
+  await filesDialog.locator('#close-files').click();
 
   // Exercise the local host toggle across the real media/data connection.
   await indicator.evaluate(session => window.__rendererSmoke.emit({ type: 'state', payload: { session } }), states.host.session);

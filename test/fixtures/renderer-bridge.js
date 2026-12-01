@@ -14,7 +14,9 @@
     'approvePair', 'rejectPair', 'retryPair', 'cancelPair', 'revoke', 'peerControl', 'connect', 'connectTerminal', 'disconnect', 'pauseHosting', 'sessionFailed',
     'signal', 'captureSource', 'input', 'sessionConnected', 'sessionAlive', 'sessionStats', 'permissions',
     'openPermissions', 'listDisplays', 'startQuickConnect', 'stopQuickConnect', 'sessionReady', 'showSession', 'toggleFullscreen', 'exportConnection', 'importConnection',
-    'getSshProfile', 'openSsh', 'localTerminalReady', 'localTerminalResize', 'localTerminalOutputReady'];
+    'getSshProfile', 'openSsh', 'peerDesktopAccess', 'readClipboard', 'writeClipboard',
+    'pickSendFiles', 'listLocalDir', 'openLocalFile', 'readFileChunk', 'beginReceiveFile', 'writeReceiveChunk', 'finishReceiveFile', 'abortFileTransfer', 'openReceivedFolder',
+    'localTerminalReady', 'localTerminalResize', 'localTerminalOutputReady'];
   window.bridge = Object.fromEntries(names.map(name => [name, (...args) => window.__smokeInvoke(name, args)]));
   window.bridge.onEvent = callback => {
     handlers.push(callback);

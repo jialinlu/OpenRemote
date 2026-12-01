@@ -108,10 +108,16 @@
           <div class="form-grid">
             <label>设备名称<input id="setting-name" maxlength="80" required autocomplete="off"></label>
             <label>被控显示器<select id="setting-display" aria-describedby="display-feedback"><option value="">主显示器</option></select><small id="display-feedback" class="field-help" role="status" hidden></small></label>
-            <label>画面质量<select id="setting-quality"><option value="balanced">均衡 · 1080p / 30fps / 6 Mbps</option><option value="sharp">清晰 · 最高 4K / 30fps / 16 Mbps</option><option value="smooth">流畅 · 1080p / 60fps / 10 Mbps</option></select></label>
+            <label>画面质量<select id="setting-quality"><option value="balanced">均衡 · 1080p / 30fps / 6 Mbps</option><option value="sharp">清晰 · 最高 4K / 30fps / 16 Mbps</option><option value="smooth">流畅 · 1080p / 60fps / 10 Mbps</option><option value="ultra">原画 · 最高 4K / 60fps / 32 Mbps</option></select></label>
+            <label>视频编码偏好<select id="setting-codec"><option value="auto">自动优选（VP9 高阶 / H.264 硬编）</option><option value="vp9">VP9 优先（优先 4:4:4 / 10-bit 锐利文字）</option><option value="av1">AV1 优先（屏幕文字内容编码调优）</option><option value="h264">H.264 High 优先（原生硬编低占用）</option></select></label>
           </div>
           <p class="field-help">分辨率和帧率为目标上限，实际表现取决于显示器、编码器与网络。</p>
-          <div class="login-choice"><label class="checkbox-label"><input type="checkbox" id="setting-autolaunch">登录系统后启动（打包版生效）</label></div>
+          <div class="login-choice settings-toggles">
+            <label class="checkbox-label"><input type="checkbox" id="setting-autolaunch">登录系统后启动（打包版生效）</label>
+            <label class="checkbox-label"><input type="checkbox" id="setting-shareaudio">被控时共享本机系统声音</label>
+            <label class="checkbox-label"><input type="checkbox" id="setting-prevent-sleep">等待连接时保持屏幕唤醒（防休眠自动锁屏）</label>
+            <label class="checkbox-label"><input type="checkbox" id="setting-allow-locked">锁屏时仍允许无人值守连接桌面（macOS 支持远程唤醒输密码）</label>
+          </div>
         </article>
         <details class="network-details card">
           <summary>高级网络设置 · 自建服务与 TURN</summary>

@@ -6,8 +6,71 @@ let state, rtc = null, toastTimer;
 const profiles = {
  balanced:{width:1920,height:1080,fps:30,bitrate:6000000},
  sharp:{width:3840,height:2160,fps:30,bitrate:16000000},
- smooth:{width:1920,height:1080,fps:60,bitrate:10000000}
+ smooth:{width:1920,height:1080,fps:60,bitrate:10000000},
+ ultra:{width:3840,height:2160,fps:60,bitrate:32000000}
 };
+const normalizeClip = text => String(text || '').replace(/\r\n/g, '\n');
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${bytes || 0} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+function setVideoContentHint(track, quality) {
+  if (!track) return;
+  if (quality === 'smooth') { track.contentHint = 'motion'; return; }
+  if (quality === 'sharp' || quality === 'ultra') {
+    track.contentHint = 'text';
+    if (track.contentHint === 'text') return;
+  }
+  track.contentHint = 'detail';
+}
+function codecRank(codec, order) {
+  const mime = String(codec.mimeType || '').toLowerCase();
+  const base = order.indexOf(mime);
+  if (base === -1) return 999;
+  const fmtp = String(codec.sdpFmtpLine || '').toLowerCase();
+  let sub = 5;
+  if (mime === 'video/vp9') {
+    if (/profile-id=[13]\b/.test(fmtp)) sub = 0;
+    else if (/profile-id=2\b/.test(fmtp)) sub = 1;
+    else if (/profile-id=0\b/.test(fmtp) || !fmtp) sub = 2;
+  } else if (mime === 'video/av1') {
+    if (/profile=1\b/.test(fmtp)) sub = 0;
+    else if (/profile=0\b/.test(fmtp) || !fmtp) sub = 1;
+  } else if (mime === 'video/h264') {
+    if (/profile-level-id=(?:64|f4)003[234]/.test(fmtp)) sub = 0;
+    else if (/profile-level-id=(?:64|f4)/.test(fmtp)) sub = 1;
+    else if (/profile-level-id=4d/.test(fmtp)) sub = 2;
+    else sub = 3;
+  } else if (mime === 'video/vp8') {
+    sub = 0;
+  }
+  return base * 10 + sub;
+}
+function applyVideoCodecPreference(transceiver, codecPref = 'auto') {
+  if (!transceiver || typeof transceiver.setCodecPreferences !== 'function') return;
+  const capabilities = RTCRtpReceiver.getCapabilities?.('video') || RTCRtpSender.getCapabilities?.('video');
+  if (!capabilities?.codecs?.length) return;
+  const orderMap = {
+    vp9: ['video/vp9', 'video/av1', 'video/h264', 'video/vp8'],
+    av1: ['video/av1', 'video/vp9', 'video/h264', 'video/vp8'],
+    h264: ['video/h264', 'video/vp9', 'video/av1', 'video/vp8'],
+    auto: ['video/vp9', 'video/av1', 'video/h264', 'video/vp8'],
+  };
+  const order = orderMap[codecPref] || orderMap.auto;
+  const aux = new Set(['video/rtx', 'video/red', 'video/ulpfec', 'video/flexfec-03']);
+  const primary = [];
+  const resilience = [];
+  for (const codec of capabilities.codecs) {
+    const mime = String(codec.mimeType || '').toLowerCase();
+    if (mime === 'video/h265') continue;
+    if (aux.has(mime)) resilience.push(codec);
+    else if (order.includes(mime)) primary.push(codec);
+  }
+  if (!primary.length) return;
+  primary.sort((a, b) => codecRank(a, order) - codecRank(b, order));
+  try { transceiver.setCodecPreferences([...primary, ...resilience]); } catch {}
+}
 function toast(message) { $('toast').textContent=String(message); $('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,6000); }
 async function run(task) { try {return await task();} catch(error){toast(error.message);} }
 function render(next) {
@@ -41,6 +104,51 @@ $('control-enabled').addEventListener('change', () => {
   updateSessionView();
 });
 $('swap-cmd-ctrl').addEventListener('change', () => releaseInput());
+function syncAudioButton(s = rtc) {
+  const btn = $('audio-toggle');
+  const visible = Boolean(s?.role === 'viewer' && s.kind === 'desktop' && (s.hostSharesAudio || s.hasRemoteAudio));
+  btn.hidden = !visible;
+  const active = Boolean(visible && s.audioEnabled);
+  btn.setAttribute('aria-pressed', String(active));
+  btn.textContent = active ? '声音：开' : '声音：关';
+}
+$('audio-toggle').addEventListener('click', () => {
+  if (!rtc || rtc.role !== 'viewer') return;
+  rtc.audioEnabled = !rtc.audioEnabled;
+  const audioEl = $('remote-audio');
+  audioEl.muted = !rtc.audioEnabled;
+  if (rtc.audioEnabled && audioEl.srcObject) audioEl.play().catch(() => {});
+  syncAudioButton(rtc);
+});
+async function pollClipboard(s = rtc) {
+  if (!s || !isCurrent(s) || s.kind !== 'desktop' || !s.connected || s.viewOnly || s.channel?.readyState !== 'open') return;
+  if (s.role === 'viewer') {
+    if (!$('clipboard-sync').checked || !$('control-enabled').checked) return;
+    const text = await api.readClipboard(65536).catch(() => '');
+    if (!text || !isCurrent(s) || normalizeClip(text) === normalizeClip(s.lastClipboardText)) return;
+    s.lastClipboardText = text;
+    if (s.channel?.readyState === 'open' && s.channel.bufferedAmount < 65536) {
+      s.channel.send(JSON.stringify({ type: 'clipboard-set', text, inputRevision: s.inputRevision }));
+    }
+  } else if (s.clipboardSync) {
+    const text = await api.readClipboard(65536).catch(() => '');
+    if (!text || !isCurrent(s) || s.viewOnly || normalizeClip(text) === normalizeClip(s.lastClipboardText)) return;
+    s.lastClipboardText = text;
+    if (s.channel?.readyState === 'open' && s.channel.bufferedAmount < 65536) {
+      s.channel.send(JSON.stringify({ type: 'clipboard-push', text }));
+    }
+  }
+}
+$('clipboard-sync').addEventListener('change', () => run(async () => {
+  if (!rtc || rtc.role !== 'viewer' || rtc.kind !== 'desktop') return;
+  const enabled = $('clipboard-sync').checked && !rtc.viewOnly && $('control-enabled').checked;
+  if (enabled) {
+    rtc.lastClipboardText = await api.readClipboard(65536).catch(() => '');
+  }
+  if (rtc.channel?.readyState === 'open') {
+    rtc.channel.send(JSON.stringify({ type: 'clipboard-sync', enabled, inputRevision: rtc.inputRevision }));
+  }
+}));
 $('paste-clipboard').addEventListener('click', () => run(async () => {
   const text = await api.readClipboard();
   if (!text) return toast('本机剪贴板中没有可粘贴的文本。');
@@ -51,6 +159,162 @@ $('display-select').addEventListener('change', () => {
   releaseInput();
   rtc.channel.send(JSON.stringify({ type: 'select-display', displayId: $('display-select').value }));
 });
+function setFileStatus(text) {
+  const el = $('file-transfer-status');
+  el.textContent = text || '';
+  el.hidden = !text;
+}
+function sendFileMessage(s, message) {
+  if (!isCurrent(s) || s.fileChannel?.readyState !== 'open') throw new Error('文件传输通道尚未就绪。');
+  s.fileChannel.send(JSON.stringify(message));
+}
+function requestRemoteDir(subPath = '') {
+  if (!rtc || rtc.role !== 'viewer' || rtc.fileChannel?.readyState !== 'open') return;
+  sendFileMessage(rtc, { type: 'list-req', path: subPath });
+}
+function renderRemoteDir(s, dir) {
+  s.remoteDir = dir.currentPath === '~' ? '' : String(dir.currentPath || '');
+  s.remoteParentDir = dir.parentPath ?? null;
+  $('remote-dir-path').textContent = dir.currentPath === '~' || !dir.currentPath ? '~' : `~/${dir.currentPath}`;
+  $('remote-dir-up').disabled = s.remoteParentDir === null || s.transferBusy;
+  $('remote-dir-refresh').disabled = Boolean(s.transferBusy);
+  const list = $('remote-file-list');
+  const entries = Array.isArray(dir.entries) ? dir.entries : [];
+  if (!entries.length) {
+    const empty = document.createElement('p');
+    empty.className = 'remote-file-empty';
+    empty.textContent = '此文件夹下没有可传输的普通文件。';
+    list.replaceChildren(empty);
+    return;
+  }
+  list.replaceChildren(...entries.map(entry => {
+    const row = document.createElement('div');
+    row.className = 'remote-file-item';
+    row.setAttribute('role', 'listitem');
+    const main = document.createElement('div');
+    main.className = 'remote-file-main';
+    const nameEl = document.createElement('div');
+    nameEl.className = 'remote-file-name';
+    nameEl.textContent = (entry.kind === 'dir' ? '📁 ' : '📄 ') + entry.name;
+    nameEl.title = entry.name;
+    const metaEl = document.createElement('div');
+    metaEl.className = 'remote-file-meta';
+    metaEl.textContent = entry.kind === 'dir' ? '文件夹' : formatBytes(entry.size);
+    main.append(nameEl, metaEl);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.disabled = Boolean(s.transferBusy);
+    if (entry.kind === 'dir') {
+      btn.textContent = '打开';
+      btn.addEventListener('click', () => run(() => requestRemoteDir(entry.relativePath)));
+    } else {
+      btn.textContent = '下载';
+      btn.addEventListener('click', () => run(() => {
+        if (!rtc || rtc.transferBusy) return;
+        setFileStatus(`正在请求下载「${entry.name}」…`);
+        sendFileMessage(rtc, { type: 'download-req', path: entry.relativePath });
+      }));
+    }
+    row.append(main, btn);
+    return row;
+  }));
+}
+function syncFileBusyUi(s = rtc) {
+  const busy = Boolean(s?.transferBusy);
+  $('upload-files').disabled = busy;
+  $('remote-dir-refresh').disabled = busy;
+  $('remote-dir-up').disabled = busy || s?.remoteParentDir === null || s?.remoteParentDir === undefined;
+  for (const btn of $('remote-file-list').querySelectorAll('button')) btn.disabled = busy;
+}
+async function waitForFileDrain(channel) {
+  if (!channel || channel.readyState !== 'open' || channel.bufferedAmount <= 262144) return;
+  await new Promise(resolve => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      channel.removeEventListener('bufferedamountlow', done);
+      channel.removeEventListener('close', done);
+      resolve();
+    };
+    const timer = setTimeout(done, 120);
+    channel.addEventListener('bufferedamountlow', done, { once: true });
+    channel.addEventListener('close', done, { once: true });
+  });
+}
+async function streamOpenedFile(s, meta) {
+  const { transferId, name, size } = meta;
+  const readyPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      s.pendingReady.delete(transferId);
+      reject(new Error('等待对端接收响应超时。'));
+    }, 15000);
+    s.pendingReady.set(transferId, {
+      resolve: value => { clearTimeout(timer); resolve(value); },
+      reject: error => { clearTimeout(timer); reject(error); },
+    });
+  });
+  try {
+    sendFileMessage(s, { type: 'file-start', transferId, name, size });
+    await readyPromise;
+    let sent = 0;
+    while (isCurrent(s)) {
+      await waitForFileDrain(s.fileChannel);
+      const chunk = await api.readFileChunk(s.sessionId, transferId);
+      if (chunk.data) {
+        sendFileMessage(s, { type: 'file-chunk', transferId, data: chunk.data });
+        sent += chunk.bytes || 0;
+        if (s.role === 'viewer' && size > 0) {
+          const pct = Math.min(100, Math.round((sent / size) * 100));
+          setFileStatus(`正在发送「${name}」… ${pct}% (${formatBytes(sent)} / ${formatBytes(size)})`);
+        }
+      }
+      if (chunk.done) {
+        sendFileMessage(s, { type: 'file-end', transferId, sha256: chunk.sha256 });
+        break;
+      }
+    }
+  } catch (error) {
+    s.pendingReady.delete(transferId);
+    await api.abortFileTransfer(s.sessionId, transferId).catch(() => {});
+    try { sendFileMessage(s, { type: 'file-abort', transferId, message: error.message }); } catch {}
+    throw error;
+  }
+}
+$('open-files').addEventListener('click', () => {
+  if (!rtc || rtc.role !== 'viewer' || rtc.fileChannel?.readyState !== 'open') return;
+  const dlg = $('files-dialog');
+  if (!dlg.open) dlg.showModal();
+  requestRemoteDir(rtc.remoteDir || '');
+});
+$('close-files').addEventListener('click', () => { if ($('files-dialog').open) $('files-dialog').close(); });
+$('open-received-dir').addEventListener('click', () => run(() => rtc && api.openReceivedFolder(rtc.sessionId)));
+$('remote-dir-refresh').addEventListener('click', () => run(() => requestRemoteDir(rtc?.remoteDir || '')));
+$('remote-dir-up').addEventListener('click', () => run(() => {
+  if (rtc && rtc.remoteParentDir !== null && rtc.remoteParentDir !== undefined) requestRemoteDir(rtc.remoteParentDir);
+}));
+$('upload-files').addEventListener('click', () => run(async () => {
+  const s = rtc;
+  if (!s || s.role !== 'viewer' || s.transferBusy || s.fileChannel?.readyState !== 'open') return;
+  const picked = await api.pickSendFiles(s.sessionId);
+  if (!picked?.length) return;
+  s.transferBusy = true;
+  syncFileBusyUi(s);
+  try {
+    for (const meta of picked) {
+      if (!isCurrent(s)) break;
+      setFileStatus(`准备发送「${meta.name}」(${formatBytes(meta.size)})…`);
+      await streamOpenedFile(s, meta);
+    }
+  } finally {
+    if (isCurrent(s)) {
+      s.transferBusy = false;
+      syncFileBusyUi(s);
+      requestRemoteDir(s.remoteDir || '');
+    }
+  }
+}));
 function showSessionIdentity(session) {
   const terminal = session.kind === 'terminal';
   const resource = terminal ? '远程终端' : '远程桌面';
@@ -76,8 +340,15 @@ function updateSessionView(s = rtc) {
   $('keyboard-input').disabled = !controlling;
   $('paste-clipboard').hidden = !viewer;
   $('paste-clipboard').disabled = !controlling || hostTerminalUnfocused;
+  $('clipboard-sync-wrap').hidden = !viewer || terminal;
+  $('clipboard-sync').disabled = !controlling;
   $('swap-cmd-wrap').hidden = !viewer || terminal || !isMacViewer;
   $('swap-cmd-ctrl').disabled = !controlling;
+  const fileReady = Boolean(viewer && !terminal && controlling && s?.fileChannel?.readyState === 'open');
+  $('open-files').hidden = !viewer || terminal;
+  $('open-files').disabled = !fileReady;
+  if (!fileReady && $('files-dialog')?.open) $('files-dialog').close();
+  syncAudioButton(s);
   const showDisplaySelect = viewer && !terminal && Array.isArray(s?.displays) && s.displays.length > 1;
   $('display-select').hidden = !showDisplaySelect;
   $('display-select').disabled = !controlling;
@@ -124,9 +395,13 @@ function applyInputPolicy(s, policy) {
   s.viewOnly = policy.viewOnly;
   s.inputRevision = policy.inputRevision;
   s.generation++;
-  if (s.role === 'viewer' && s.viewOnly) {
-    $('control-enabled').checked = false;
-    releaseInput();
+  if (s.viewOnly) {
+    s.clipboardSync = false;
+    if (s.role === 'viewer') {
+      $('control-enabled').checked = false;
+      $('clipboard-sync').checked = false;
+      releaseInput();
+    }
   }
   updateSessionView();
   return true;
@@ -165,10 +440,22 @@ async function fail(s, reason) {
 function endLocal(reason) {
   const s = rtc; rtc = null;
   if (s) {
-    s.closed = true; clearInterval(s.heartbeat); clearInterval(s.statsTimer); clearTimeout(s.retryTimer); clearTimeout(s.failTimer); clearTimeout(s.stallTimer);
-    s.channel?.close(); s.pc?.close(); s.stream?.getTracks().forEach(track => track.stop());
+    s.closed = true;
+    clearInterval(s.heartbeat); clearInterval(s.statsTimer); clearInterval(s.clipboardTimer);
+    clearTimeout(s.retryTimer); clearTimeout(s.failTimer); clearTimeout(s.stallTimer);
+    for (const pending of s.pendingReady?.values() || []) pending.reject(new Error('远程会话已结束。'));
+    s.pendingReady?.clear();
+    s.fileChannel?.close(); s.channel?.close(); s.pc?.close();
+    s.audioTrack?.stop();
+    s.stream?.getTracks().forEach(track => track.stop());
   }
-  $('remote-video').srcObject = null; $('video-placeholder').hidden = false; $('host-banner').hidden = true;
+  $('remote-video').srcObject = null;
+  $('remote-audio').srcObject = null;
+  $('remote-audio').muted = true;
+  if ($('files-dialog')?.open) $('files-dialog').close();
+  setFileStatus('');
+  $('remote-file-list').replaceChildren();
+  $('video-placeholder').hidden = false; $('host-banner').hidden = true;
   $('session-title').textContent = '远程会话';
   $('session-title').title = '';
   updateSessionView();
@@ -178,12 +465,40 @@ function endLocal(reason) {
     $('placeholder-title').textContent = '远程会话已结束';
     $('placeholder-message').textContent = reason;
   }
-  for (const id of ['resolution', 'fps', 'bitrate', 'rtt', 'route']) $('stat-' + id).textContent = '—';
+  for (const id of ['resolution', 'fps', 'bitrate', 'codec', 'rtt', 'route']) $('stat-' + id).textContent = '—';
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+}
+async function captureHostAudioTrack(s, source) {
+  if (!navigator.mediaDevices) return null;
+  if (typeof navigator.mediaDevices.getDisplayMedia === 'function') {
+    try {
+      const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      displayStream.getVideoTracks().forEach(t => t.stop());
+      const audioTrack = displayStream.getAudioTracks()[0] || null;
+      if (audioTrack) return audioTrack;
+    } catch {}
+  }
+  if (!isMacViewer && typeof navigator.mediaDevices.getUserMedia === 'function') {
+    try {
+      const audioStream = await navigator.mediaDevices.getUserMedia({
+        audio: { mandatory: { chromeMediaSource: 'desktop' } },
+        video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: source.id, maxWidth: 320, maxHeight: 180, maxFrameRate: 1 } },
+      });
+      audioStream.getVideoTracks().forEach(t => t.stop());
+      return audioStream.getAudioTracks()[0] || null;
+    } catch {}
+  }
+  return null;
 }
 async function startRtc(details) {
   endLocal();
-  const s = { ...details, candidates: [], lastHeartbeat: performance.now(), closed: false, recovering: false, generation: 0, negotiation: Promise.resolve(), inputChain: Promise.resolve(), lastInputError: 0, receivedInputs: 0, inputWindow: performance.now(), pendingInputs: 0, restartCount: 0 };
+  const s = {
+    ...details, candidates: [], lastHeartbeat: performance.now(), closed: false, recovering: false,
+    generation: 0, negotiation: Promise.resolve(), inputChain: Promise.resolve(), fileRecvChain: Promise.resolve(),
+    lastInputError: 0, receivedInputs: 0, inputWindow: performance.now(), pendingInputs: 0, restartCount: 0,
+    clipboardSync: false, lastClipboardText: '', hasRemoteAudio: false, hostSharesAudio: false, audioEnabled: true,
+    fileChannel: null, pendingReady: new Map(), transferBusy: false, remoteDir: '', remoteParentDir: null,
+  };
   const policy = s.role === 'host' && state?.session?.sessionId === s.sessionId ? state.session : details;
   s.viewOnly = policy.viewOnly === true;
   s.inputRevision = policy.inputRevision ?? 0;
@@ -193,6 +508,10 @@ async function startRtc(details) {
   rtc = s;
   showSessionIdentity(s);
   $('control-enabled').checked = !s.viewOnly;
+  $('clipboard-sync').checked = false;
+  setFileStatus('');
+  $('remote-dir-path').textContent = '~';
+  $('remote-dir-up').disabled = true;
   $('bitrate-label').textContent = details.role === 'viewer' ? '接收码率' : '发送码率';
   $('host-banner').hidden = details.role !== 'host';
   updateSessionView();
@@ -200,6 +519,15 @@ async function startRtc(details) {
   pc.onicecandidate = event => { if (event.candidate) signal(s, 'ice', { candidate: event.candidate.toJSON() }).catch(() => { if (!s.connected) fail(s, 'negotiation-failed'); }); };
   pc.ontrack = event => {
     if (!isCurrent(s) || s.role !== 'viewer') return;
+    if (event.track.kind === 'audio') {
+      const audioEl = $('remote-audio');
+      audioEl.srcObject = event.streams[0] || new MediaStream([event.track]);
+      s.hasRemoteAudio = true;
+      audioEl.muted = !s.audioEnabled;
+      if (s.audioEnabled) audioEl.play().catch(() => {});
+      updateSessionView();
+      return;
+    }
     $('remote-video').srcObject = event.streams[0] || new MediaStream([event.track]);
     $('remote-video').play().catch(() => {}); updateSessionView();
   };
@@ -217,12 +545,18 @@ async function startRtc(details) {
     }
   };
   if (s.role === 'viewer') {
-    pc.addTransceiver('video', { direction: 'recvonly' });
+    s.videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+    applyVideoCodecPreference(s.videoTransceiver, s.settings?.codec || 'auto');
+    if (s.kind === 'desktop') {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+      attachFileChannel(s, pc.createDataChannel('files', { ordered: true }));
+    }
     attachChannel(s, pc.createDataChannel('input', { ordered: true }));
   } else {
     pc.ondatachannel = event => {
-      if (event.channel.label !== 'input' || s.channel) { event.channel.close(); return; }
-      attachChannel(s, event.channel);
+      if (event.channel.label === 'input' && !s.channel) { attachChannel(s, event.channel); return; }
+      if (event.channel.label === 'files' && s.kind === 'desktop' && !s.fileChannel) { attachFileChannel(s, event.channel); return; }
+      event.channel.close();
     };
     let source;
     try { source = await api.captureSource(s.sessionId); }
@@ -234,7 +568,7 @@ async function startRtc(details) {
     const terminal = s.kind === 'terminal';
     if (terminal && (source?.mediaSource !== 'tab' || !source.id)) return fail(s, 'source-missing');
     if (!terminal) { s.displays = source.displays || []; s.activeDisplayId = source.displayId || ''; }
-    const profile = profiles[s.settings.quality];
+    const profile = profiles[s.settings?.quality] || profiles.balanced;
     let stream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { mandatory: { chromeMediaSource: terminal ? 'tab' : 'desktop', chromeMediaSourceId: source.id, maxWidth: Math.min(source.width, profile.width), maxHeight: Math.min(source.height, profile.height), maxFrameRate: profile.fps } } });
@@ -243,12 +577,21 @@ async function startRtc(details) {
     }
     if (!isCurrent(s)) { stream.getTracks().forEach(track => track.stop()); return; }
     s.stream = stream;
-    const track = stream.getVideoTracks()[0]; track.contentHint = s.settings.quality === 'smooth' ? 'motion' : 'detail';
+    const track = stream.getVideoTracks()[0];
+    setVideoContentHint(track, s.settings?.quality);
     track.addEventListener('ended', () => { if (s.stream === stream) fail(s, 'capture-stopped'); });
     pc.addTrack(track, stream);
+    if (!terminal && s.settings?.shareAudio) {
+      const audioTrack = await captureHostAudioTrack(s, source);
+      if (!isCurrent(s)) { audioTrack?.stop(); return; }
+      if (audioTrack) {
+        s.audioTrack = audioTrack;
+        pc.addTrack(audioTrack, stream);
+      }
+    }
     // Host runs in a hidden renderer; do not preview our own capture (hall-of-mirrors).
     document.body.classList.add('host-session');
-    await signal(s, 'session-accept');
+    await signal(s, 'session-accept', { codec: s.settings?.codec || 'auto', audio: Boolean(s.audioTrack) });
   }
   if (!isCurrent(s)) return;
   s.heartbeat = setInterval(() => {
@@ -259,6 +602,9 @@ async function startRtc(details) {
     sendHeartbeat(s);
   }, 2000);
   s.statsTimer = setInterval(() => updateStats(s).catch(() => {}), 2000);
+  if (s.kind === 'desktop') {
+    s.clipboardTimer = setInterval(() => pollClipboard(s).catch(() => {}), 1400);
+  }
 }
 async function switchHostDisplay(s, displayId) {
   if (!isCurrent(s) || s.role !== 'host' || s.kind !== 'desktop' || s.viewOnly || s.switchingDisplay) return;
@@ -268,11 +614,11 @@ async function switchHostDisplay(s, displayId) {
     releaseHost(s);
     const source = await api.captureSource(s.sessionId, displayId);
     if (!isCurrent(s)) return;
-    const profile = profiles[s.settings.quality];
+    const profile = profiles[s.settings?.quality] || profiles.balanced;
     const nextStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: source.id, maxWidth: Math.min(source.width, profile.width), maxHeight: Math.min(source.height, profile.height), maxFrameRate: profile.fps } } });
     if (!isCurrent(s)) { nextStream.getTracks().forEach(t => t.stop()); return; }
     const nextTrack = nextStream.getVideoTracks()[0];
-    nextTrack.contentHint = s.settings.quality === 'smooth' ? 'motion' : 'detail';
+    setVideoContentHint(nextTrack, s.settings?.quality);
     nextTrack.addEventListener('ended', () => { if (s.stream === nextStream) fail(s, 'capture-stopped'); });
     const sender = s.pc.getSenders().find(item => item.track?.kind === 'video');
     if (sender) await sender.replaceTrack(nextTrack);
@@ -288,15 +634,119 @@ async function switchHostDisplay(s, displayId) {
     s.switchingDisplay = false;
   }
 }
+function attachFileChannel(s, channel) {
+  s.fileChannel = channel;
+  try { channel.bufferedAmountLowThreshold = 65536; } catch {}
+  channel.onopen = () => { if (isCurrent(s)) updateSessionView(); };
+  channel.onclose = () => { if (isCurrent(s)) updateSessionView(); };
+  channel.onerror = () => { if (isCurrent(s)) updateSessionView(); };
+  channel.onmessage = event => {
+    if (!isCurrent(s) || typeof event.data !== 'string' || event.data.length > 96000) return;
+    let msg;
+    try { msg = JSON.parse(event.data); } catch { return; }
+    if (!msg || typeof msg.type !== 'string') return;
+    if (msg.type === 'file-ready') {
+      s.pendingReady.get(msg.transferId)?.resolve(true);
+      s.pendingReady.delete(msg.transferId);
+      return;
+    }
+    if (msg.type === 'file-abort') {
+      const pending = s.pendingReady.get(msg.transferId);
+      if (pending) {
+        s.pendingReady.delete(msg.transferId);
+        pending.reject(new Error(msg.message || '对端已中止文件传输。'));
+      } else {
+        s.fileRecvChain = s.fileRecvChain.then(() => api.abortFileTransfer(s.sessionId, msg.transferId)).catch(() => {});
+        if (s.role === 'viewer') {
+          s.transferBusy = false;
+          syncFileBusyUi(s);
+          setFileStatus(msg.message || '文件传输已取消。');
+        }
+      }
+      return;
+    }
+    if (msg.type === 'file-error') {
+      if (s.role === 'viewer') {
+        s.transferBusy = false;
+        syncFileBusyUi(s);
+        setFileStatus(msg.message || '文件操作失败。');
+      }
+      return;
+    }
+    if (msg.type === 'list-res' && s.role === 'viewer') {
+      renderRemoteDir(s, msg);
+      return;
+    }
+    if (msg.type === 'file-done' && s.role === 'viewer') {
+      setFileStatus(`已发送并存入远端「下载 / OpenRemote / ${msg.savedName}」（SHA-256 已校验）。`);
+      return;
+    }
+    if (msg.type === 'list-req' && s.role === 'host') {
+      if (!s.connected || s.viewOnly) return;
+      api.listLocalDir(s.sessionId, typeof msg.path === 'string' ? msg.path : '')
+        .then(dir => sendFileMessage(s, { type: 'list-res', ...dir }))
+        .catch(error => { try { sendFileMessage(s, { type: 'file-error', message: error.message }); } catch {} });
+      return;
+    }
+    if (msg.type === 'download-req' && s.role === 'host') {
+      if (!s.connected || s.viewOnly || s.transferBusy || typeof msg.path !== 'string') return;
+      s.transferBusy = true;
+      api.openLocalFile(s.sessionId, msg.path)
+        .then(meta => streamOpenedFile(s, meta))
+        .catch(error => { try { sendFileMessage(s, { type: 'file-error', message: error.message }); } catch {} })
+        .finally(() => { s.transferBusy = false; });
+      return;
+    }
+    if (['file-start', 'file-chunk', 'file-end'].includes(msg.type)) {
+      s.fileRecvChain = s.fileRecvChain.then(async () => {
+        if (!isCurrent(s)) return;
+        if (s.role === 'host' && s.viewOnly) throw new Error('当前仅允许观看，已拒绝文件写入。');
+        if (msg.type === 'file-start') {
+          if (s.role === 'viewer') {
+            s.transferBusy = true;
+            syncFileBusyUi(s);
+            setFileStatus(`正在接收「${msg.name}」(${formatBytes(msg.size)})…`);
+          }
+          await api.beginReceiveFile(s.sessionId, { transferId: msg.transferId, name: msg.name, size: msg.size });
+          sendFileMessage(s, { type: 'file-ready', transferId: msg.transferId });
+        } else if (msg.type === 'file-chunk') {
+          const progress = await api.writeReceiveChunk(s.sessionId, msg.transferId, msg.data);
+          if (s.role === 'viewer' && progress.size > 0) {
+            const pct = Math.min(100, Math.round((progress.received / progress.size) * 100));
+            setFileStatus(`正在下载… ${pct}% (${formatBytes(progress.received)} / ${formatBytes(progress.size)})`);
+          }
+        } else if (msg.type === 'file-end') {
+          const saved = await api.finishReceiveFile(s.sessionId, msg.transferId, msg.sha256);
+          sendFileMessage(s, { type: 'file-done', transferId: msg.transferId, savedName: saved.savedName, size: saved.size });
+          if (s.role === 'viewer') {
+            s.transferBusy = false;
+            syncFileBusyUi(s);
+            setFileStatus(`已下载到本机「下载 / OpenRemote / ${saved.savedName}」（SHA-256 已校验）。`);
+          }
+        }
+      }).catch(error => {
+        api.abortFileTransfer(s.sessionId, msg.transferId).catch(() => {});
+        try { sendFileMessage(s, { type: 'file-abort', transferId: msg.transferId, message: error.message }); } catch {}
+        if (s.role === 'viewer') {
+          s.transferBusy = false;
+          syncFileBusyUi(s);
+          setFileStatus(error.message || '接收文件失败。');
+        }
+      });
+    }
+  };
+}
 function attachChannel(s, channel) {
   s.channel = channel;
   channel.onopen = () => { if (!isCurrent(s)) return; s.lastHeartbeat = performance.now(); sendHeartbeat(s); updateSessionView(); };
   channel.onclose = () => { if (isCurrent(s)) { releaseHost(s); fail(s, 'input-channel'); } };
   channel.onerror = () => { if (isCurrent(s)) fail(s, 'input-channel'); };
   channel.onmessage = event => {
-    if (!isCurrent(s) || typeof event.data !== 'string' || event.data.length > 24000) return;
+    if (!isCurrent(s) || typeof event.data !== 'string' || event.data.length > 140000) return;
     try {
       const input = JSON.parse(event.data);
+      const isClipPayload = input?.type === 'clipboard-set' || input?.type === 'clipboard-push';
+      if (event.data.length > 24000 && !isClipPayload) return;
       if (input?.type === 'heartbeat') {
         s.lastHeartbeat = performance.now();
         if (s.role === 'viewer') {
@@ -313,6 +763,27 @@ function attachChannel(s, channel) {
       }
       if (input?.type === 'select-display') {
         if (s.role === 'host' && s.connected && !s.viewOnly) switchHostDisplay(s, input.displayId);
+        return;
+      }
+      if (input?.type === 'clipboard-sync') {
+        if (s.role === 'host' && s.kind === 'desktop' && s.connected && !s.viewOnly && (input.inputRevision ?? 0) === s.inputRevision) {
+          s.clipboardSync = input.enabled === true;
+          if (s.clipboardSync) api.readClipboard(65536).then(text => { if (isCurrent(s)) s.lastClipboardText = text || ''; }).catch(() => {});
+        }
+        return;
+      }
+      if (input?.type === 'clipboard-set') {
+        if (s.role === 'host' && s.kind === 'desktop' && s.connected && !s.viewOnly && (input.inputRevision ?? 0) === s.inputRevision && typeof input.text === 'string' && input.text) {
+          s.lastClipboardText = input.text;
+          api.writeClipboard(s.sessionId, input.text, input.inputRevision).catch(() => {});
+        }
+        return;
+      }
+      if (input?.type === 'clipboard-push') {
+        if (s.role === 'viewer' && s.kind === 'desktop' && s.connected && !s.viewOnly && $('clipboard-sync').checked && $('control-enabled').checked && typeof input.text === 'string' && input.text) {
+          s.lastClipboardText = input.text;
+          api.writeClipboard(s.sessionId, input.text).catch(() => {});
+        }
         return;
       }
       if (!input || s.role !== 'host' || !s.connected || s.viewOnly || (input.inputRevision ?? 0) !== s.inputRevision) return;
@@ -351,6 +822,10 @@ async function acceptSignal(message) {
     const { type, payload } = message;
     if (type === 'session-accept' && s.role === 'viewer') {
       s.terminalAccepted = true;
+      s.hostSharesAudio = Boolean(payload?.audio);
+      const viewerCodec = s.settings?.codec || 'auto';
+      const hostCodec = ['vp9', 'av1', 'h264'].includes(payload?.codec) ? payload.codec : 'auto';
+      applyVideoCodecPreference(s.videoTransceiver, viewerCodec !== 'auto' ? viewerCodec : hostCodec);
       updateSessionView();
       await makeOffer(s);
     } else if (type === 'restart-request' && s.role === 'viewer') await makeOffer(s, true);
@@ -360,11 +835,16 @@ async function acceptSignal(message) {
       for (const candidate of s.candidates.splice(0)) if (!candidate.usernameFragment || s.pc.remoteDescription.sdp.includes('a=ice-ufrag:' + candidate.usernameFragment)) await s.pc.addIceCandidate(candidate).catch(() => {});
       if (type === 'offer') {
         await s.pc.setLocalDescription(await s.pc.createAnswer());
+        const profile = profiles[s.settings?.quality] || profiles.balanced;
         for (const sender of s.pc.getSenders()) if (sender.track?.kind === 'video') {
           const parameters = sender.getParameters();
           if (!parameters.encodings?.length) parameters.encodings = [{}];
-          parameters.encodings.forEach(encoding => { encoding.maxBitrate = profiles[s.settings.quality].bitrate; encoding.maxFramerate = profiles[s.settings.quality].fps; });
-          parameters.degradationPreference = s.settings.quality === 'smooth' ? 'maintain-framerate' : 'maintain-resolution';
+          parameters.encodings.forEach(encoding => {
+            encoding.maxBitrate = profile.bitrate;
+            encoding.maxFramerate = profile.fps;
+            if (s.settings?.quality === 'sharp' || s.settings?.quality === 'ultra') encoding.scaleResolutionDownBy = 1;
+          });
+          parameters.degradationPreference = s.settings?.quality === 'smooth' ? 'maintain-framerate' : 'maintain-resolution';
           await sender.setParameters(parameters);
         }
         await signal(s, 'answer', { description: s.pc.localDescription.toJSON() });
@@ -388,6 +868,15 @@ async function updateStats(s) {
     if (report.type === (s.role === 'viewer' ? 'inbound-rtp' : 'outbound-rtp') && report.kind === 'video') {
       $('stat-resolution').textContent = report.frameWidth && report.frameHeight ? `${report.frameWidth} × ${report.frameHeight}` : '—';
       $('stat-fps').textContent = report.framesPerSecond === undefined ? '—' : Math.round(report.framesPerSecond) + ' fps';
+      const codecReport = report.codecId ? reports.get(report.codecId) : null;
+      const rawCodec = codecReport?.mimeType?.split('/')[1]?.toUpperCase();
+      if (['VP8', 'VP9', 'AV1', 'H264', 'H265'].includes(rawCodec)) {
+        health.codec = rawCodec;
+        const fmtp = String(codecReport?.sdpFmtpLine || '');
+        const chromaTag = rawCodec === 'VP9' && /profile-id=[13]\b/.test(fmtp) ? ' 4:4:4'
+          : rawCodec === 'AV1' && /profile=1\b/.test(fmtp) ? ' 4:4:4' : '';
+        $('stat-codec').textContent = rawCodec + chromaTag;
+      }
       health.width=report.frameWidth;health.height=report.frameHeight;health.fps=report.framesPerSecond;
       if(report.packetsLost!==undefined)health.packetsLost=Math.max(0,report.packetsLost);
       health.framesDecoded=report.framesDecoded;
@@ -548,6 +1037,7 @@ keyboard.addEventListener('blur',releaseInput);
 $('remote-video').addEventListener('loadeddata', () => updateSessionView());
 $('remote-video').addEventListener('playing', () => updateSessionView());
 $('viewport').addEventListener('focus',()=>{if(rtc?.role==='viewer'&&$('control-enabled').checked)keyboard.focus({preventScroll:true});});
+window.addEventListener('focus', () => { if (rtc?.role === 'viewer') pollClipboard(rtc).catch(() => {}); });
 window.addEventListener('blur', releaseInput);
 document.addEventListener('visibilitychange', () => { if (document.hidden) releaseInput(); });
 let events = Promise.resolve();

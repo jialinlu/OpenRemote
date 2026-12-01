@@ -22,6 +22,11 @@
     </div>
     <div class="remote-actions">
       <select id="display-select" aria-label="切换远端显示器" hidden></select>
+      <button id="audio-toggle" type="button" aria-pressed="false" hidden>声音：关</button>
+      <label class="control-switch" id="clipboard-sync-wrap" hidden>
+        <input type="checkbox" id="clipboard-sync">
+        <span>同步剪贴板</span>
+      </label>
       <label class="control-switch" id="swap-cmd-wrap" hidden>
         <input type="checkbox" id="swap-cmd-ctrl">
         <span>⌘ 映射 Ctrl</span>
@@ -31,12 +36,14 @@
         <span id="control-label">键鼠控制</span>
       </label>
       <button id="paste-clipboard" type="button" hidden disabled>粘贴文本</button>
+      <button id="open-files" type="button" aria-haspopup="dialog" aria-controls="files-dialog" hidden disabled>文件</button>
       <button id="fullscreen" type="button" aria-pressed="false" disabled>全屏</button>
       <button class="disconnect-remote" id="disconnect" type="button">断开</button>
     </div>
   </header>
   <div class="viewport" id="viewport" tabindex="0" aria-label="远程桌面" aria-describedby="keyboard-hint">
     <video id="remote-video" autoplay playsinline muted></video>
+    <audio id="remote-audio" autoplay muted></audio>
     <textarea id="keyboard-input" class="keyboard-input" aria-label="远程键盘输入" aria-describedby="keyboard-hint" autocomplete="off" autocapitalize="off" spellcheck="false" rows="1" disabled></textarea>
     <div class="video-placeholder" id="video-placeholder">
       <div class="connection-spinner" aria-hidden="true"></div>
@@ -52,12 +59,35 @@
         <div><dt>分辨率</dt><dd id="stat-resolution">—</dd></div>
         <div><dt>帧率</dt><dd id="stat-fps">—</dd></div>
         <div><dt id="bitrate-label">接收码率</dt><dd id="stat-bitrate">—</dd></div>
+        <div><dt>编码格式</dt><dd id="stat-codec">—</dd></div>
         <div><dt>网络往返</dt><dd id="stat-rtt">—</dd></div>
         <div><dt>连接路径</dt><dd id="stat-route">—</dd></div>
       </dl>
     </details>
     <p id="keyboard-hint"><span class="key-combo"><kbd>Shift</kbd> + <kbd>Esc</kbd></span><span>释放键鼠并返回工具栏</span></p>
   </footer>
+  <dialog id="files-dialog" aria-labelledby="files-title">
+    <div class="files-head">
+      <h2 id="files-title">双向文件传输</h2>
+      <button id="close-files" type="button" aria-label="关闭文件传输">×</button>
+    </div>
+    <p class="files-note">接收的文件经 SHA-256 完整性校验后自动存入「下载 / OpenRemote」文件夹，不会覆盖已有同名文件。</p>
+    <div class="files-toolbar">
+      <button id="upload-files" class="primary-action" type="button">发送本机文件到远端</button>
+      <button id="open-received-dir" type="button">打开本机接收目录</button>
+    </div>
+    <p id="file-transfer-status" class="files-status" role="status" hidden></p>
+    <div class="remote-browser">
+      <div class="remote-browser-bar">
+        <code id="remote-dir-path">~</code>
+        <div class="remote-browser-actions">
+          <button id="remote-dir-up" type="button" disabled>上级目录</button>
+          <button id="remote-dir-refresh" type="button">刷新</button>
+        </div>
+      </div>
+      <div id="remote-file-list" class="remote-file-list" role="list"></div>
+    </div>
+  </dialog>
   <div id="toast" role="status" hidden></div>
   <script src="session.js"></script>
 </body>

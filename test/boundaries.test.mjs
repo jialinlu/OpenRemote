@@ -149,10 +149,31 @@ test('settings reject insecure public relay URLs and malformed basic values', ()
     assert.doesNotThrow(() => validateSettings({ ...baseSettings(), relayUrl }));
   }
   for (const patch of [{ name: '' }, { name: ' \t ' }, { name: 'x'.repeat(81) },
-    { name: 'name\nforged' }, { name: 'name\u007f' }, { quality: 'ultra' },
+    { name: 'name\nforged' }, { name: 'name\u007f' }, { quality: '8k' }, { codec: 'hevc' },
     { iceServers: null }, { iceServers: Array.from({ length: 9 }, () => ({ urls: 'stun:stun.example.com' })) }]) {
     assert.throws(() => validateSettings({ ...baseSettings(), ...patch }));
   }
+  const advanced = validateSettings({
+    ...baseSettings(),
+    quality: 'ultra',
+    codec: 'vp9',
+    shareAudio: true,
+    allowWhenLocked: true,
+    preventDisplaySleep: true,
+  });
+  assert.equal(advanced.quality, 'ultra');
+  assert.equal(advanced.codec, 'vp9');
+  assert.equal(advanced.shareAudio, true);
+  assert.equal(advanced.allowWhenLocked, true);
+  assert.equal(advanced.preventDisplaySleep, true);
+  for (const codec of ['auto', 'vp9', 'av1', 'h264']) {
+    assert.equal(validateSettings({ ...baseSettings(), codec }).codec, codec);
+  }
+  const defaults = validateSettings(baseSettings());
+  assert.equal(defaults.codec, 'auto');
+  assert.equal(defaults.shareAudio, false);
+  assert.equal(defaults.allowWhenLocked, false);
+  assert.equal(defaults.preventDisplaySleep, false);
 });
 
 test('ICE settings require bounded explicit credentials and reject URL credential injection', () => {

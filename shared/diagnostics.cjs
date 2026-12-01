@@ -9,6 +9,7 @@ function cleanSessionStats(value) {
     connectionState: ['new', 'connecting', 'connected', 'disconnected', 'failed', 'closed'],
     iceConnectionState: ['new', 'checking', 'connected', 'completed', 'disconnected', 'failed', 'closed'],
     route: ['direct', 'relay', 'unknown'],
+    codec: ['VP8', 'VP9', 'AV1', 'H264', 'H265', 'unknown'],
   };
   for (const [key, allowed] of Object.entries(enums)) {
     if (value[key] !== undefined) { if (!allowed.includes(value[key])) throw new Error('Invalid session statistics'); result[key] = value[key]; }

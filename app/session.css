@@ -36,7 +36,7 @@ button:disabled, input:disabled, select:disabled, .control-switch:has(input:disa
   display: flex;
   align-items: center;
 }
-.remote-brand { flex: 1; min-width: 0; gap: 11px; }
+.remote-brand { flex: 1 1 180px; min-width: 140px; gap: 11px; }
 .device-mark {
   flex: none;
   display: grid;
@@ -89,7 +89,7 @@ button:disabled, input:disabled, select:disabled, .control-switch:has(input:disa
 }
 #session-role[data-mode="read-only"] { color: var(--or-brand-text, #9cc9f4); background: var(--or-brand-light, #193752); }
 #session-role[data-mode="reconnecting"] { color: var(--or-warning, #f6c789); background: var(--or-warning-light, #402d14); }
-.remote-actions { flex: none; gap: 8px; }
+.remote-actions { flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .control-switch {
   position: relative;
   gap: 7px;
@@ -150,7 +150,8 @@ button:disabled, input:disabled, select:disabled, .control-switch:has(input:disa
   color: var(--or-text, #fff);
   font-size: 13px;
 }
-#paste-clipboard::before { display: none; }
+#paste-clipboard::before, #open-files::before, #audio-toggle::before { display: none; }
+#audio-toggle[aria-pressed="true"] { border-color: var(--or-brand-text, #62abf5); color: var(--or-brand-text, #9cc9f4); }
 #fullscreen { --glyph: url("icons/full_screen_maximize_20_regular.svg"); }
 #fullscreen[aria-pressed="true"] { --glyph: url("icons/full_screen_minimize_20_regular.svg"); }
 .remote-actions #disconnect { --glyph: url("icons/plug_disconnected_20_regular.svg"); color: var(--or-danger, #f1a5a8); border-color: color-mix(in srgb, var(--or-danger, #f1a5a8) 42%, transparent); background: var(--or-danger-light, #3d2021); }
@@ -216,12 +217,46 @@ button:disabled, input:disabled, select:disabled, .control-switch:has(input:disa
 #connection-details[open] summary::after { transform: rotate(180deg); }
 .session-metrics {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 12px;
   margin: 3px 6px 0;
   padding: 9px 0 7px;
   border-top: 1px solid var(--or-border, #414141);
 }
+#files-dialog {
+  width: 560px;
+  max-width: min(94vw, 560px);
+  padding: 18px 20px;
+  border: 1px solid var(--or-stroke, #646464);
+  border-radius: 10px;
+  color: var(--or-text, #fff);
+  background: var(--or-surface, #252628);
+  box-shadow: 0 18px 44px #0008;
+}
+#files-dialog::backdrop { background: #0007; }
+.files-head, .files-toolbar, .remote-browser-bar, .remote-browser-actions, .remote-file-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.files-head h2 { font-size: 18px; font-weight: 600; }
+.files-note { margin-top: 6px; color: var(--or-muted, #bbb); font-size: 12px; }
+.files-toolbar { justify-content: flex-start; margin-top: 12px; }
+#files-dialog button {
+  min-height: 32px; padding: 4px 11px; border: 1px solid var(--or-stroke, #646464);
+  border-radius: var(--or-radius, 4px); background: var(--or-subtle, #323336); color: var(--or-text, #fff); font-size: 13px;
+}
+#files-dialog button.primary-action { background: var(--or-brand, #2b7de9); border-color: transparent; color: #fff; font-weight: 600; }
+#files-dialog button:disabled { opacity: .45; }
+#close-files { width: 30px; padding: 0; font-size: 18px; }
+.files-status { margin-top: 10px; padding: 8px 11px; border-radius: 5px; background: #193752; color: #cfe6ff; font-size: 12px; overflow-wrap: anywhere; }
+.remote-browser { margin-top: 12px; border: 1px solid var(--or-border, #414141); border-radius: 6px; overflow: hidden; background: #18191b; }
+.remote-browser-bar { padding: 8px 10px; border-bottom: 1px solid var(--or-border, #414141); background: #202225; font-size: 12px; }
+#remote-dir-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #9cc9f4; }
+.remote-file-list { max-height: 270px; overflow-y: auto; font-size: 13px; }
+.remote-file-item { padding: 7px 11px; border-bottom: 1px solid #282a2e; }
+.remote-file-item:last-child { border-bottom: 0; }
+.remote-file-name { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+button.remote-dir-entry { border: 0 !important; background: transparent !important; padding: 2px 4px !important; color: #9cc9f4 !important; justify-content: flex-start; }
+.remote-file-meta { flex: none; color: var(--or-muted, #aaa); font-size: 12px; font-variant-numeric: tabular-nums; }
 .session-metrics dd { color: var(--or-text, #fff); font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
 #keyboard-hint { position: absolute; top: 3px; right: 20px; min-height: 30px; gap: 6px; }
 .key-combo { gap: 3px; }

@@ -1,5 +1,6 @@
 'use strict';
 const { app, BrowserWindow, ipcMain, desktopCapturer, screen, safeStorage, clipboard, systemPreferences, globalShortcut, dialog, Menu, Tray, nativeImage, shell, powerSaveBlocker, powerMonitor, session } = require('electron');
+const { spawn } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -15,11 +16,14 @@ const { PairingCode, deviceNumber } = require('../shared/pairing-code.cjs');
 const pairingCode = new PairingCode();
 const { cleanSessionStats } = require('../shared/diagnostics.cjs');
 const { normalizeSshProfile, openSshTerminal } = require('../shared/ssh.cjs');
+const { FileTransferManager, listSafeDirectory } = require('../shared/file-transfer.cjs');
 
 const { TerminalConsent } = require('../shared/terminal-consent.cjs');
 const { HostTerminalWindow } = require('../shared/host-terminal-window.cjs');
 const consent = new TerminalConsent();
 let hostTerminal;
+let fileTransfer;
+let backgroundWakeMode = '';
 
 app.setName('bridgedesk'); // Stable OS key-store namespace; product name is OpenRemote.
 app.setAboutPanelOptions({ applicationName: 'OpenRemote', applicationVersion: app.getVersion() });
@@ -43,7 +47,12 @@ const APP_URL = pathToFileURL(path.join(__dirname, 'index.html')).href;
 const REMOTE_URL = pathToFileURL(path.join(__dirname, 'session.html')).href;
 const SHARING_URL = pathToFileURL(path.join(__dirname, 'sharing.html')).href;
 const REMOTE_ONLY = new Set(['session-start', 'signal']);
-const REMOTE_METHODS = new Set(['snapshot', 'session-ready', 'disconnect', 'session-failed', 'signal', 'capture-source', 'input', 'session-connected', 'session-alive', 'session-stats', 'toggle-fullscreen', 'read-clipboard']);
+const REMOTE_METHODS = new Set([
+  'snapshot', 'session-ready', 'disconnect', 'session-failed', 'signal', 'capture-source', 'input',
+  'session-connected', 'session-alive', 'session-stats', 'toggle-fullscreen', 'read-clipboard', 'write-clipboard',
+  'pick-send-files', 'list-local-dir', 'open-local-file', 'read-file-chunk', 'begin-receive-file',
+  'write-receive-chunk', 'finish-receive-file', 'abort-file-transfer', 'open-received-folder',
+]);
 const failureReasons = new Map([
   ['source-missing', '所选显示器已断开，请在被控端重新选择共享屏幕。'],
   ['capture-permission', '无法采集所选屏幕，请检查被控端屏幕录制权限。'],
@@ -133,7 +142,7 @@ function load() {
     if (!Array.isArray(data.peers) || data.peers.length > 32) throw new Error('设备配置损坏。');
     data.peers.forEach(protocol.validatePublicIdentity);
   } else {
-    data = { identity: protocol.createIdentity(), peers: [], settings: { name: os.hostname().slice(0, 80) || '我的电脑', relayUrl: '', connectionMode: 'join', quality: 'balanced', iceServers: DEFAULT_ICE, hostEnabled: false, autoLaunch: false, displayId: '', relayOnly: false } };
+    data = { identity: protocol.createIdentity(), peers: [], settings: { name: os.hostname().slice(0, 80) || '我的电脑', relayUrl: '', connectionMode: 'join', quality: 'balanced', codec: 'auto', iceServers: DEFAULT_ICE, hostEnabled: false, autoLaunch: false, displayId: '', relayOnly: false, shareAudio: false, allowWhenLocked: false, preventDisplaySleep: false } };
     persist();
   }
 }
@@ -180,9 +189,23 @@ function scheduleDiagnostic() {
   }, 250); diagnosticTimer.unref();
 }
 function syncBackgroundWakeLock() {
-  const needed = data.settings.hostEnabled || data.settings.connectionMode === 'quick-host';
-  if (needed && backgroundWakeLock === undefined) backgroundWakeLock = powerSaveBlocker.start('prevent-app-suspension');
-  if (!needed && backgroundWakeLock !== undefined) { powerSaveBlocker.stop(backgroundWakeLock); backgroundWakeLock = undefined; }
+  const preventDisplay = data.settings.hostEnabled && data.settings.preventDisplaySleep;
+  const neededMode = preventDisplay ? 'prevent-display-sleep' : (data.settings.hostEnabled || data.settings.connectionMode === 'quick-host') ? 'prevent-app-suspension' : '';
+  if (neededMode === backgroundWakeMode) return;
+  if (backgroundWakeLock !== undefined) {
+    if (powerSaveBlocker.isStarted(backgroundWakeLock)) powerSaveBlocker.stop(backgroundWakeLock);
+    backgroundWakeLock = undefined;
+  }
+  backgroundWakeMode = neededMode;
+  if (neededMode) backgroundWakeLock = powerSaveBlocker.start(neededMode);
+}
+function wakeLocalDisplay() {
+  if (process.platform !== 'darwin') return;
+  try {
+    const child = spawn('/usr/bin/caffeinate', ['-u', '-t', '5'], { stdio: 'ignore', windowsHide: true });
+    child.on('error', () => {});
+    child.unref?.();
+  } catch {}
 }
 function showWindow() { win?.show(); win?.focus(); }
 function updateTray() {
@@ -296,6 +319,8 @@ function stopSession(reason = '会话已断开。', notify = true) {
   consent.clear();
   const current = gate.end();
   const terminal = hostTerminal; hostTerminal = undefined;
+  const transfer = fileTransfer; fileTransfer = undefined;
+  transfer?.dispose().catch(() => {});
   try { terminal?.dispose(); } catch { /* Finish closing the network session even if the local process already exited. */ }
   if (win && !win.isDestroyed()) win.webContents.setIgnoreMenuShortcuts(false);
   clearTimeout(sessionTimer); if (current?.kind !== 'terminal') native?.release();
@@ -317,6 +342,11 @@ function startSession(peer, sessionId, role, inputPolicyVersion, kind = 'desktop
   if (consent.pending) throw new Error('本机正在确认远程访问请求。');
   const active = gate.begin({ peer, sessionId, role, kind, hostEnabled: data.settings.hostEnabled, inputPolicyVersion });
   try {
+    if (kind === 'desktop') {
+      let downloadsDir;
+      try { downloadsDir = app.getPath('downloads'); } catch { downloadsDir = app.getPath('userData'); }
+      fileTransfer = new FileTransferManager({ receiveDir: path.join(downloadsDir, 'OpenRemote'), browseRoot: os.homedir() });
+    }
     if (role === 'host') showSharingIndicator(active);
     createRemoteWindow(active);
     if (role === 'host' && kind === 'terminal') {
@@ -505,10 +535,14 @@ async function receive(message) {
   if (type === 'session-request') {
     if (gate.matches(peer.id, payload.sessionId)) return;
     try {
-      if (locked || suspended || powerMonitor.getSystemIdleState(1) === 'locked') throw new Error('被控电脑已锁屏或休眠，请先在本机解锁。');
       if (!data.settings.hostEnabled || peer.allowControl !== true) throw new Error('此设备未获准控制本机。');
       const access = peerDesktopAccess(peer);
       if (access === 'terminal-only') throw new Error('机主仅允许此设备申请远程终端，未开放完整桌面访问。');
+      const isLocked = locked || powerMonitor.getSystemIdleState(1) === 'locked';
+      if (suspended || (isLocked && !(data.settings.allowWhenLocked && access === 'unattended'))) {
+        throw new Error('被控电脑已锁屏或休眠，请先在本机解锁（或在被控端设置开启锁屏连接）。');
+      }
+      if (isLocked) wakeLocalDisplay();
       if (!native.trusted) throw new Error('被控端输入权限或组件尚未就绪。');
       if (permissions().screen === 'denied') throw new Error('被控端尚未授予屏幕录制权限。');
       if (access === 'confirm') {
@@ -766,15 +800,100 @@ function setupIpc() {
     }
     changed();
   });
-  bind('read-clipboard', () => {
-    if (!gate.active || gate.active.role !== 'viewer') throw new Error('当前不在控制会话中。');
+  bind('read-clipboard', (maxBytes = 16384) => {
+    if (!gate.active) throw new Error('当前不在远程会话中。');
+    if (gate.active.role === 'host' && (gate.active.kind !== 'desktop' || !gate.active.connected || gate.active.viewOnly || !data.settings.hostEnabled || !peerFor(gate.active.peerId)?.allowControl)) {
+      return '';
+    }
+    const limit = maxBytes === 65536 ? 65536 : 16384;
     const text = clipboard.readText();
     if (!text) return '';
-    if (text.includes('\0')) throw new Error('剪贴板含有空字符，请移除后再粘贴。');
-    if (Buffer.byteLength(text, 'utf8') > 16384 || JSON.stringify(text).length > 23000) {
-      throw new Error('剪贴板文本过长，请分段粘贴，每次最多 16 KiB。');
+    if (text.includes('\0')) {
+      if (limit === 16384) throw new Error('剪贴板含有空字符，请移除后再粘贴。');
+      return '';
+    }
+    if (Buffer.byteLength(text, 'utf8') > limit || (limit === 16384 && JSON.stringify(text).length > 23000)) {
+      if (limit === 16384) throw new Error('剪贴板文本过长，请分段粘贴，每次最多 16 KiB。');
+      return '';
     }
     return text;
+  });
+  bind('write-clipboard', (sessionId, text, inputRevision = 0) => {
+    if (!gate.active || gate.active.sessionId !== sessionId) throw new Error('会话已结束。');
+    if (typeof text !== 'string' || !text || text.includes('\0') || Buffer.byteLength(text, 'utf8') > 65536) {
+      throw new Error('剪贴板同步内容无效或过长。');
+    }
+    if (gate.active.role === 'host') {
+      if (!gate.canInject(sessionId, inputRevision) || !data.settings.hostEnabled || !peerFor(gate.active.peerId)?.allowControl) {
+        throw new Error('剪贴板写入未获授权。');
+      }
+    }
+    clipboard.writeText(text);
+    return true;
+  });
+  function requireTransferAccess(sessionId, { hostMustAllowControl = true } = {}) {
+    const active = gate.active;
+    if (!active || active.sessionId !== sessionId || active.kind !== 'desktop' || !active.connected || !fileTransfer) {
+      throw new Error('当前桌面会话尚未建立文件传输通道。');
+    }
+    if (active.role === 'host' && hostMustAllowControl) {
+      if (active.viewOnly || !data.settings.hostEnabled || !peerFor(active.peerId)?.allowControl) {
+        throw new Error('当前会话已限制文件传输权限。');
+      }
+    }
+    return active;
+  }
+  bind('pick-send-files', async sessionId => {
+    const active = requireTransferAccess(sessionId);
+    if (active.role !== 'viewer') throw new Error('仅控制端可主动选择上传文件。');
+    const result = await dialog.showOpenDialog(remoteWin || win, {
+      title: '选择要发送到远端电脑的文件',
+      properties: ['openFile', 'multiSelections'],
+    });
+    if (result.canceled || !result.filePaths?.length) return [];
+    const opened = [];
+    for (const filePath of result.filePaths.slice(0, 8)) {
+      opened.push(await fileTransfer.openSendFile(filePath));
+    }
+    return opened;
+  });
+  bind('list-local-dir', async (sessionId, subPath = '') => {
+    const active = requireTransferAccess(sessionId);
+    if (active.role !== 'host') throw new Error('仅被控端支持响应远端目录浏览。');
+    return listSafeDirectory(fileTransfer.browseRoot, subPath);
+  });
+  bind('open-local-file', async (sessionId, relativePath) => {
+    const active = requireTransferAccess(sessionId);
+    if (active.role !== 'host') throw new Error('仅被控端支持打开被下载文件。');
+    return fileTransfer.openSendFile(relativePath, { requireWithinBrowseRoot: true });
+  });
+  bind('read-file-chunk', (sessionId, transferId) => {
+    requireTransferAccess(sessionId);
+    return fileTransfer.readNextChunk(transferId);
+  });
+  bind('begin-receive-file', (sessionId, meta) => {
+    requireTransferAccess(sessionId);
+    return fileTransfer.beginReceive(meta || {});
+  });
+  bind('write-receive-chunk', (sessionId, transferId, data) => {
+    requireTransferAccess(sessionId);
+    return fileTransfer.writeReceiveChunk(transferId, data);
+  });
+  bind('finish-receive-file', async (sessionId, transferId, sha256) => {
+    const active = requireTransferAccess(sessionId);
+    const saved = await fileTransfer.finishReceive(transferId, sha256);
+    if (active.role === 'host') emit('notice', `已接收文件「${saved.savedName}」，保存在下载目录 OpenRemote 文件夹。`);
+    return { savedName: saved.savedName, size: saved.size };
+  });
+  bind('abort-file-transfer', async (sessionId, transferId) => {
+    if (!gate.active || gate.active.sessionId !== sessionId || !fileTransfer) return;
+    await Promise.allSettled([fileTransfer.abortSend(transferId), fileTransfer.abortReceive(transferId)]);
+  });
+  bind('open-received-folder', async sessionId => {
+    if (!gate.active || gate.active.sessionId !== sessionId || !fileTransfer) throw new Error('会话已结束。');
+    await fs.promises.mkdir(fileTransfer.receiveDir, { recursive: true, mode: 0o700 });
+    await shell.openPath(fileTransfer.receiveDir);
+    return true;
   });
   function requestSession(id, kind) {
     const peer = peerFor(id); if (!peer) throw new Error('设备未配对。');
@@ -795,7 +914,13 @@ function setupIpc() {
       if (gate.active !== active || active.inputRevision !== revision) throw new Error('共享权限已变化。');
     }
     if (gate.setViewOnly(sessionId, viewOnly)) {
-      if (viewOnly) { if (active.kind === 'terminal') hostTerminal?.release(); else native.release(); }
+      if (viewOnly) {
+        if (active.kind === 'terminal') hostTerminal?.release(); else native.release();
+        if (fileTransfer) {
+          for (const id of [...fileTransfer.sending.keys()]) fileTransfer.abortSend(id);
+          for (const id of [...fileTransfer.receiving.keys()]) fileTransfer.abortReceive(id);
+        }
+      }
       changed();
     }
     return sharingState();
@@ -907,6 +1032,21 @@ else {
     }
     session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => callback(mediaPermission(contents, permission)));
     session.defaultSession.setPermissionCheckHandler(mediaPermission);
+    if (typeof session.defaultSession.setDisplayMediaRequestHandler === 'function') {
+      session.defaultSession.setDisplayMediaRequestHandler(async (request, callback) => {
+        try {
+          if (gate.active?.role !== 'host' || gate.active.kind !== 'desktop' || !data.settings.shareAudio || request.frame?.url !== REMOTE_URL) {
+            callback({});
+            return;
+          }
+          const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+          const targetId = gate.active.displayId ?? screen.getPrimaryDisplay().id;
+          const source = sources.find(s => s.display_id === String(targetId)) || sources[0];
+          if (!source) { callback({}); return; }
+          callback({ video: source, audio: 'loopback' });
+        } catch { callback({}); }
+      });
+    }
     const trayIcon = nativeImage.createFromPath(path.join(__dirname, 'icon.png')).resize({ width: 20, height: 20 });
     tray = new Tray(trayIcon); tray.on('click', showWindow); updateTray();
     setupIpc(); await win.loadFile(path.join(__dirname, 'index.html')); relayConnect(); syncBackgroundWakeLock();
@@ -921,7 +1061,12 @@ else {
     });
     powerMonitor.on('suspend', () => { suspended = true; stopSession('电脑即将休眠。'); });
     powerMonitor.on('resume', () => { suspended = false; });
-    powerMonitor.on('lock-screen', () => { locked = true; stopSession('本机屏幕已锁定。'); });
+    powerMonitor.on('lock-screen', () => {
+      locked = true;
+      const keepUnattended = gate.active?.role === 'host' && gate.active.kind === 'desktop' &&
+        data.settings.allowWhenLocked && peerDesktopAccess(peerFor(gate.active.peerId)) === 'unattended';
+      if (!keepUnattended) stopSession('本机屏幕已锁定。');
+    });
     powerMonitor.on('unlock-screen', () => { locked = false; });
     const watchdog = setInterval(() => {
       if (!gate.isStalled()) return;
