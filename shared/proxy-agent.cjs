@@ -1,5 +1,17 @@
 'use strict';
+const { isIP } = require('node:net');
+const tls = require('node:tls');
 const { HttpsProxyAgent } = require('https-proxy-agent');
+
+class IpSafeHttpsProxyAgent extends HttpsProxyAgent {
+  connect(req, opts) {
+    const rawHost = typeof opts?.host === 'string' ? opts.host.replace(/^\[|\]$/g, '') : '';
+    const nextOpts = rawHost && isIP(rawHost) && !opts.checkServerIdentity
+      ? { ...opts, checkServerIdentity: (_name, cert) => tls.checkServerIdentity(rawHost, cert) }
+      : opts;
+    return super.connect(req, nextOpts);
+  }
+}
 
 function proxyError(message) {
   const error = new Error(message); error.code = 'BRIDGEDESK_PROXY'; return error;
@@ -73,6 +85,6 @@ async function resolveProxyUrl(address, { resolveProxy, env = process.env, timeo
 
 async function createProxyAgent(address, options = {}) {
   const proxy = await resolveProxyUrl(address, options);
-  return proxy ? new HttpsProxyAgent(proxy) : undefined;
+  return proxy ? new IpSafeHttpsProxyAgent(proxy) : undefined;
 }
 module.exports = { createProxyAgent, resolveProxyUrl };

@@ -81,3 +81,20 @@ test('RelayClient cancellation ignores a late proxy resolver and never dials the
   assert.equal(client.status, 'disconnected'); assert.equal(client.ws, null);
   assert.equal(client.resolving, null);
 });
+
+test('proxy agent preserves IP SAN verification instead of falling back to localhost', async () => {
+  const agent = await createProxyAgent('wss://203.0.113.10/', { env: {}, resolveProxy: async () => 'PROXY 127.0.0.1:8080' });
+  const baseProto = Object.getPrototypeOf(Object.getPrototypeOf(agent));
+  const originalConnect = baseProto.connect;
+  let capturedOpts;
+  baseProto.connect = function (_req, opts) { capturedOpts = opts; return Promise.resolve(null); };
+  try {
+    await agent.connect({}, { host: '203.0.113.10', port: 443, secureEndpoint: true });
+    assert.equal(typeof capturedOpts.checkServerIdentity, 'function');
+    assert.equal(capturedOpts.checkServerIdentity('localhost', { subjectaltname: 'IP Address:203.0.113.10' }), undefined);
+    assert.ok(capturedOpts.checkServerIdentity('localhost', { subjectaltname: 'IP Address:198.51.100.1' }) instanceof Error);
+  } finally {
+    baseProto.connect = originalConnect;
+    agent.destroy();
+  }
+});
