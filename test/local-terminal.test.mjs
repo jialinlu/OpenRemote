@@ -11,6 +11,8 @@ test('macOS shell environment preserves user PATH while appending standard Homeb
   assert.ok(env.PATH.startsWith('/custom/bin:/usr/bin:'));
   assert.ok(env.PATH.includes('/opt/homebrew/bin'));
   assert.ok(env.PATH.includes('/usr/local/bin'));
+  assert.equal(env.OPENREMOTE_HOST_TERMINAL, '1');
+  assert.equal(env.OPENREMOTE_MAIN_PID, String(process.pid));
 });
 
 test('local terminal validates dimensions and callbacks before starting a shell', { skip: !supported }, () => {

@@ -20,6 +20,8 @@ function shellEnvironment(platform = process.platform, sourceEnv = process.env) 
     env.PATH = entries.join(':');
   }
   env.TERM = 'xterm-256color';
+  env.OPENREMOTE_HOST_TERMINAL = '1';
+  env.OPENREMOTE_MAIN_PID = String(process.pid);
   return env;
 }
 

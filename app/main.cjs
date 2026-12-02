@@ -994,8 +994,8 @@ function setupIpc() {
       try { send(peerFor(gate.active.peerId), 'session-stats', { sessionId, stats }); } catch {}
     }
   });
-  let cachedBounds = null, cachedDisplayId = null, cachedAt = 0;
-  bind('input', (sessionId, event) => {
+  let cachedBounds = null, cachedDisplayId = null, cachedAt = 0, lastFastMoveSeq = 0, lastFastMoveSession = '';
+  function injectAuthorizedInput(sessionId, event) {
     if (!gate.canInject(sessionId, event?.inputRevision) || !data.settings.hostEnabled || !peerFor(gate.active.peerId)?.allowControl) throw new Error('输入未获授权。');
     if (gate.active.kind === 'terminal') return hostTerminal?.input(event);
     const now = Date.now();
@@ -1015,7 +1015,20 @@ function setupIpc() {
       cachedAt = now;
     }
     native.inject(event, bounds);
-  });
+  }
+  bind('input', (sessionId, event) => injectAuthorizedInput(sessionId, event));
+  if (typeof ipcMain.on === 'function') {
+    ipcMain.on('bridge:fast-move', (ipcEvent, sessionId, event) => {
+      if (ipcEvent.sender !== remoteWin?.webContents || ipcEvent.senderFrame !== remoteWin.webContents.mainFrame || ipcEvent.senderFrame.url !== REMOTE_URL) return;
+      if (!event || event.type !== 'move') return;
+      if (lastFastMoveSession !== sessionId) { lastFastMoveSession = sessionId; lastFastMoveSeq = 0; }
+      if (Number.isSafeInteger(event.seq)) {
+        if (event.seq <= lastFastMoveSeq) return;
+        lastFastMoveSeq = event.seq;
+      }
+      try { injectAuthorizedInput(sessionId, event); } catch {}
+    });
+  }
 }
 
 if (!app.requestSingleInstanceLock()) app.quit();

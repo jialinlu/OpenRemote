@@ -4,10 +4,10 @@ const api = window.bridge;
 const isMacViewer = navigator.platform.startsWith('Mac');
 let state, rtc = null, toastTimer;
 const profiles = {
- balanced:{width:1920,height:1080,fps:30,bitrate:6000000},
- sharp:{width:3840,height:2160,fps:30,bitrate:16000000},
- smooth:{width:1920,height:1080,fps:60,bitrate:10000000},
- ultra:{width:3840,height:2160,fps:60,bitrate:32000000}
+ balanced:{width:1920,height:1080,fps:60,bitrate:12000000,minKbps:3000,startKbps:6000},
+ sharp:{width:3840,height:2160,fps:60,bitrate:28000000,minKbps:7000,startKbps:14000},
+ smooth:{width:1920,height:1080,fps:60,bitrate:18000000,minKbps:4500,startKbps:9000},
+ ultra:{width:3840,height:2160,fps:60,bitrate:48000000,minKbps:12000,startKbps:24000}
 };
 const normalizeClip = text => String(text || '').replace(/\r\n/g, '\n');
 function formatBytes(bytes) {
@@ -15,28 +15,71 @@ function formatBytes(bytes) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
 }
-function setVideoContentHint(track, quality) {
+function setVideoContentHint(track, _quality, terminal = false) {
   if (!track) return;
-  if (quality === 'smooth') { track.contentHint = 'motion'; return; }
-  if (quality === 'sharp' || quality === 'ultra') {
-    track.contentHint = 'text';
-    if (track.contentHint === 'text') return;
-  }
-  track.contentHint = 'detail';
+  track.contentHint = terminal ? 'detail' : 'motion';
 }
-function codecRank(codec, order) {
+function boostVideoSdpBitrate(sdp, profile) {
+  if (typeof sdp !== 'string' || !profile?.minKbps) return sdp;
+  const maxKbps = Math.round((profile.bitrate || 12000000) / 1000);
+  const flags = `x-google-min-bitrate=${profile.minKbps};x-google-start-bitrate=${profile.startKbps};x-google-max-bitrate=${maxKbps}`;
+  const lines = sdp.split('\r\n');
+  let inVideo = false;
+  const videoPts = new Set();
+  const fmtpPts = new Set();
+  for (const line of lines) {
+    if (line.startsWith('m=')) inVideo = line.startsWith('m=video ');
+    if (!inVideo) continue;
+    const rtpmap = /^a=rtpmap:(\d+)\s+(VP9|AV1|H264|VP8)\/90000/i.exec(line);
+    if (rtpmap) videoPts.add(rtpmap[1]);
+    const fmtp = /^a=fmtp:(\d+)\s+/.exec(line);
+    if (fmtp) fmtpPts.add(fmtp[1]);
+  }
+  if (!videoPts.size) return sdp;
+  inVideo = false;
+  const out = [];
+  for (const line of lines) {
+    if (line.startsWith('m=')) inVideo = line.startsWith('m=video ');
+    if (inVideo) {
+      const fmtp = /^a=fmtp:(\d+)\s+(.*)$/.exec(line);
+      if (fmtp && videoPts.has(fmtp[1]) && !/x-google-min-bitrate=/i.test(fmtp[2])) {
+        out.push(`a=fmtp:${fmtp[1]} ${fmtp[2]};${flags}`);
+        continue;
+      }
+      const rtpmap = /^a=rtpmap:(\d+)\s+/.exec(line);
+      if (rtpmap && videoPts.has(rtpmap[1]) && !fmtpPts.has(rtpmap[1])) {
+        out.push(line, `a=fmtp:${rtpmap[1]} ${flags}`);
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return out.join('\r\n');
+}
+function codecRank(codec, order, codecPref = 'auto') {
   const mime = String(codec.mimeType || '').toLowerCase();
   const base = order.indexOf(mime);
   if (base === -1) return 999;
   const fmtp = String(codec.sdpFmtpLine || '').toLowerCase();
   let sub = 5;
   if (mime === 'video/vp9') {
-    if (/profile-id=[13]\b/.test(fmtp)) sub = 0;
-    else if (/profile-id=2\b/.test(fmtp)) sub = 1;
-    else if (/profile-id=0\b/.test(fmtp) || !fmtp) sub = 2;
+    if (codecPref === 'vp9') {
+      if (/profile-id=[13]\b/.test(fmtp)) sub = 0;
+      else if (/profile-id=2\b/.test(fmtp)) sub = 1;
+      else if (/profile-id=0\b/.test(fmtp) || !fmtp) sub = 2;
+    } else {
+      if (/profile-id=0\b/.test(fmtp) || !fmtp) sub = 0;
+      else if (/profile-id=2\b/.test(fmtp)) sub = 1;
+      else if (/profile-id=[13]\b/.test(fmtp)) sub = 2;
+    }
   } else if (mime === 'video/av1') {
-    if (/profile=1\b/.test(fmtp)) sub = 0;
-    else if (/profile=0\b/.test(fmtp) || !fmtp) sub = 1;
+    if (codecPref === 'av1') {
+      if (/profile=1\b/.test(fmtp)) sub = 0;
+      else if (/profile=0\b/.test(fmtp) || !fmtp) sub = 1;
+    } else {
+      if (/profile=0\b/.test(fmtp) || !fmtp) sub = 0;
+      else if (/profile=1\b/.test(fmtp)) sub = 1;
+    }
   } else if (mime === 'video/h264') {
     if (/profile-level-id=(?:64|f4)003[234]/.test(fmtp)) sub = 0;
     else if (/profile-level-id=(?:64|f4)/.test(fmtp)) sub = 1;
@@ -55,7 +98,7 @@ function applyVideoCodecPreference(transceiver, codecPref = 'auto') {
     vp9: ['video/vp9', 'video/av1', 'video/h264', 'video/vp8'],
     av1: ['video/av1', 'video/vp9', 'video/h264', 'video/vp8'],
     h264: ['video/h264', 'video/vp9', 'video/av1', 'video/vp8'],
-    auto: ['video/vp9', 'video/av1', 'video/h264', 'video/vp8'],
+    auto: ['video/vp9', 'video/h264', 'video/av1', 'video/vp8'],
   };
   const order = orderMap[codecPref] || orderMap.auto;
   const aux = new Set(['video/rtx', 'video/red', 'video/ulpfec', 'video/flexfec-03']);
@@ -68,7 +111,7 @@ function applyVideoCodecPreference(transceiver, codecPref = 'auto') {
     else if (order.includes(mime)) primary.push(codec);
   }
   if (!primary.length) return;
-  primary.sort((a, b) => codecRank(a, order) - codecRank(b, order));
+  primary.sort((a, b) => codecRank(a, order, codecPref) - codecRank(b, order, codecPref));
   try { transceiver.setCodecPreferences([...primary, ...resilience]); } catch {}
 }
 function toast(message) { $('toast').textContent=String(message); $('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,6000); }
@@ -315,7 +358,14 @@ $('upload-files').addEventListener('click', () => run(async () => {
     }
   }
 }));
-$('local-cursor').addEventListener('change', () => updateSessionView());
+try {
+  const savedCursor = localStorage.getItem('openremote.localCursor');
+  if (savedCursor !== null) $('local-cursor').checked = savedCursor !== '0';
+} catch {}
+$('local-cursor').addEventListener('change', () => {
+  try { localStorage.setItem('openremote.localCursor', $('local-cursor').checked ? '1' : '0'); } catch {}
+  updateSessionView();
+});
 function minimizeVideoPlayoutDelay(receiver) {
   if (!receiver) return;
   try { if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0; } catch {}
@@ -478,26 +528,38 @@ function endLocal(reason) {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
 }
 async function captureHostAudioTrack(s, source) {
-  if (!navigator.mediaDevices) return null;
-  if (typeof navigator.mediaDevices.getDisplayMedia === 'function') {
-    try {
-      const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-      displayStream.getVideoTracks().forEach(t => t.stop());
-      const audioTrack = displayStream.getAudioTracks()[0] || null;
-      if (audioTrack) return audioTrack;
-    } catch {}
-  }
-  if (!isMacViewer && typeof navigator.mediaDevices.getUserMedia === 'function') {
-    try {
-      const audioStream = await navigator.mediaDevices.getUserMedia({
-        audio: { mandatory: { chromeMediaSource: 'desktop' } },
-        video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: source.id, maxWidth: 320, maxHeight: 180, maxFrameRate: 1 } },
-      });
-      audioStream.getVideoTracks().forEach(t => t.stop());
-      return audioStream.getAudioTracks()[0] || null;
-    } catch {}
-  }
-  return null;
+  let timedOut = false;
+  const attempt = (async () => {
+    if (!navigator.mediaDevices) return null;
+    if (typeof navigator.mediaDevices.getDisplayMedia === 'function') {
+      try {
+        const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        displayStream.getVideoTracks().forEach(t => t.stop());
+        const audioTrack = displayStream.getAudioTracks()[0] || null;
+        if (timedOut) { audioTrack?.stop(); return null; }
+        if (audioTrack) return audioTrack;
+      } catch {}
+    }
+    if (!isMacViewer && typeof navigator.mediaDevices.getUserMedia === 'function') {
+      try {
+        const audioStream = await navigator.mediaDevices.getUserMedia({
+          audio: { mandatory: { chromeMediaSource: 'desktop' } },
+          video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: source.id, maxWidth: 320, maxHeight: 180, maxFrameRate: 1 } },
+        });
+        audioStream.getVideoTracks().forEach(t => t.stop());
+        const audioTrack = audioStream.getAudioTracks()[0] || null;
+        if (timedOut) { audioTrack?.stop(); return null; }
+        return audioTrack;
+      } catch {}
+    }
+    return null;
+  })();
+  let timer;
+  const fallback = new Promise(resolve => {
+    timer = setTimeout(() => { timedOut = true; resolve(null); }, 2500);
+  });
+  try { return await Promise.race([attempt, fallback]); }
+  finally { clearTimeout(timer); }
 }
 async function startRtc(details) {
   endLocal();
@@ -560,7 +622,6 @@ async function startRtc(details) {
     minimizeVideoPlayoutDelay(s.videoTransceiver.receiver);
     applyVideoCodecPreference(s.videoTransceiver, s.settings?.codec || 'auto');
     if (s.kind === 'desktop') {
-      pc.addTransceiver('audio', { direction: 'recvonly' });
       attachMouseChannel(s, pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 }));
       attachFileChannel(s, pc.createDataChannel('files', { ordered: true }));
     }
@@ -592,7 +653,7 @@ async function startRtc(details) {
     if (!isCurrent(s)) { stream.getTracks().forEach(track => track.stop()); return; }
     s.stream = stream;
     const track = stream.getVideoTracks()[0];
-    setVideoContentHint(track, s.settings?.quality);
+    setVideoContentHint(track, s.settings?.quality, terminal);
     track.addEventListener('ended', () => { if (s.stream === stream) fail(s, 'capture-stopped'); });
     pc.addTrack(track, stream);
     if (!terminal && s.settings?.shareAudio) {
@@ -632,7 +693,7 @@ async function switchHostDisplay(s, displayId) {
     const nextStream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { mandatory: { chromeMediaSource: 'desktop', chromeMediaSourceId: source.id, maxWidth: Math.min(source.width, profile.width), maxHeight: Math.min(source.height, profile.height), maxFrameRate: profile.fps } } });
     if (!isCurrent(s)) { nextStream.getTracks().forEach(t => t.stop()); return; }
     const nextTrack = nextStream.getVideoTracks()[0];
-    setVideoContentHint(nextTrack, s.settings?.quality);
+    setVideoContentHint(nextTrack, s.settings?.quality, false);
     nextTrack.addEventListener('ended', () => { if (s.stream === nextStream) fail(s, 'capture-stopped'); });
     const sender = s.pc.getSenders().find(item => item.track?.kind === 'video');
     if (sender) await sender.replaceTrack(nextTrack);
@@ -755,6 +816,12 @@ function dispatchHostMove(s, input) {
   if (Number.isSafeInteger(input.seq)) {
     if (input.seq <= s.lastMouseSeq) return;
     s.lastMouseSeq = input.seq;
+  }
+  if (typeof api.fastMove === 'function') {
+    s.pendingMove = null;
+    const fastPayload = input.seq === undefined ? input : { type: 'move', x: input.x, y: input.y, seq: input.seq, ...(input.inputRevision ? { inputRevision: input.inputRevision } : {}) };
+    api.fastMove(s.sessionId, fastPayload);
+    return;
   }
   s.pendingMove = input;
   if (s.moveBusy) return;
@@ -885,6 +952,9 @@ async function acceptSignal(message) {
     if (type === 'session-accept' && s.role === 'viewer') {
       s.terminalAccepted = true;
       s.hostSharesAudio = Boolean(payload?.audio);
+      if (s.kind === 'desktop' && s.hostSharesAudio && !s.audioTransceiver) {
+        s.audioTransceiver = s.pc.addTransceiver('audio', { direction: 'recvonly' });
+      }
       const viewerCodec = s.settings?.codec || 'auto';
       const hostCodec = ['vp9', 'av1', 'h264'].includes(payload?.codec) ? payload.codec : 'auto';
       applyVideoCodecPreference(s.videoTransceiver, viewerCodec !== 'auto' ? viewerCodec : hostCodec);
@@ -893,20 +963,25 @@ async function acceptSignal(message) {
     } else if (type === 'restart-request' && s.role === 'viewer') await makeOffer(s, true);
     else if ((type === 'offer' && s.role === 'host') || (type === 'answer' && s.role === 'viewer')) {
       if (payload.description?.type !== type || typeof payload.description.sdp !== 'string' || payload.description.sdp.length > 90000) throw new Error('远端会话描述无效。');
-      await s.pc.setRemoteDescription(payload.description);
+      const profile = profiles[s.settings?.quality] || profiles.balanced;
+      const remoteDesc = type === 'offer' && s.kind === 'desktop'
+        ? { type: payload.description.type, sdp: boostVideoSdpBitrate(payload.description.sdp, profile) }
+        : payload.description;
+      await s.pc.setRemoteDescription(remoteDesc);
       for (const candidate of s.candidates.splice(0)) if (!candidate.usernameFragment || s.pc.remoteDescription.sdp.includes('a=ice-ufrag:' + candidate.usernameFragment)) await s.pc.addIceCandidate(candidate).catch(() => {});
       if (type === 'offer') {
         await s.pc.setLocalDescription(await s.pc.createAnswer());
-        const profile = profiles[s.settings?.quality] || profiles.balanced;
         for (const sender of s.pc.getSenders()) if (sender.track?.kind === 'video') {
           const parameters = sender.getParameters();
           if (!parameters.encodings?.length) parameters.encodings = [{}];
           parameters.encodings.forEach(encoding => {
             encoding.maxBitrate = profile.bitrate;
             encoding.maxFramerate = profile.fps;
-            if (s.settings?.quality === 'sharp' || s.settings?.quality === 'ultra') encoding.scaleResolutionDownBy = 1;
+            if (s.kind === 'desktop') encoding.scaleResolutionDownBy = 1;
+            if ('priority' in encoding) encoding.priority = 'high';
+            if ('networkPriority' in encoding) encoding.networkPriority = 'high';
           });
-          parameters.degradationPreference = s.settings?.quality === 'smooth' ? 'maintain-framerate' : 'maintain-resolution';
+          parameters.degradationPreference = 'maintain-resolution';
           await sender.setParameters(parameters);
         }
         await signal(s, 'answer', { description: s.pc.localDescription.toJSON() });
@@ -1019,28 +1094,46 @@ function releaseInput() {
     if (viewport.hasPointerCapture(id)) viewport.releasePointerCapture(id);
   }
 }
+let cachedVideoRect = null, cachedVideoRectAt = 0;
+function invalidateVideoRect() { cachedVideoRect = null; cachedVideoRectAt = 0; }
+window.addEventListener('resize', invalidateVideoRect);
+document.addEventListener('fullscreenchange', invalidateVideoRect);
+$('remote-video').addEventListener('loadedmetadata', invalidateVideoRect);
+$('remote-video').addEventListener('resize', invalidateVideoRect);
+$('connection-details')?.addEventListener('toggle', invalidateVideoRect);
+if (typeof ResizeObserver === 'function') {
+  const ro = new ResizeObserver(invalidateVideoRect);
+  ro.observe($('viewport'));
+  ro.observe($('remote-video'));
+}
 function position(event) {
   const video = $('remote-video');
   if (!video.videoWidth || !video.videoHeight) return null;
-  const rect = video.getBoundingClientRect();
+  const now = performance.now();
+  let rect = cachedVideoRect;
+  if (!rect || !rect.width || !rect.height || now - cachedVideoRectAt > 250) {
+    rect = cachedVideoRect = video.getBoundingClientRect();
+    cachedVideoRectAt = now;
+  }
   const scale = Math.min(rect.width / video.videoWidth, rect.height / video.videoHeight);
   const width = video.videoWidth * scale, height = video.videoHeight * scale;
   const x = (event.clientX - rect.left - (rect.width - width) / 2) / width;
   const y = (event.clientY - rect.top - (rect.height - height) / 2) / height;
   if (x < 0 || x > 1 || y < 0 || y > 1) return null;
-  return { type: 'move', x, y };
+  return { type: 'move', x: Math.round(x * 100000) / 100000, y: Math.round(y * 100000) / 100000 };
 }
 $('viewport').addEventListener('pointermove', event => {
   if (rtc?.kind === 'terminal') return;
-  const p = position(event);
+  const sample = typeof event.getCoalescedEvents === 'function' ? (event.getCoalescedEvents().at(-1) || event) : event;
+  const p = position(sample);
   if (!p) return;
   const elapsed = performance.now() - lastMove;
-  if (elapsed >= 6) {
+  if (elapsed >= 2) {
     cancelQueuedMove();
     if (sendInput(p, { preferFastMouse: true })) lastMove = performance.now();
   } else {
     queuedMove = p;
-    if (!moveFlushTimer) moveFlushTimer = setTimeout(flushQueuedMove, Math.max(1, 6 - elapsed));
+    if (!moveFlushTimer) moveFlushTimer = setTimeout(flushQueuedMove, Math.max(1, 2 - elapsed));
   }
 });
 $('viewport').addEventListener('pointerdown', event => {

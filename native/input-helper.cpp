@@ -410,6 +410,8 @@ static bool decodeText(const std::string& encoded, std::vector<uint16_t>& utf16)
 }
 
 int main(int argc, char** argv) {
+  std::ios::sync_with_stdio(false);
+  std::cin.tie(nullptr);
   const bool dryRun = argc == 2 && std::string(argv[1]) == "--validate-only";
   if (argc > 1 && !dryRun) { error("Unknown helper argument"); return 2; }
   Input input(dryRun);

@@ -505,7 +505,11 @@ try {
   await until(()=>inputs.slice(beforeComposition).some(e=>e.type==='text'),'IME commit');
   assert.deepEqual(inputs.slice(beforeComposition).filter(e=>e.type==='text').map(e=>e.text),['中文'],'composition is committed exactly once');
   assert.equal(await pages.viewer.locator('#send-text').count(),0,'no manual text feature');
-  assert.equal(await pages.viewer.locator('#viewport').evaluate(el=>getComputedStyle(el).cursor),'none','single captured cursor during control');
+  assert.equal(await pages.viewer.locator('#local-cursor').isChecked(),true,'local OS hardware cursor enabled by default');
+  assert.notEqual(await pages.viewer.locator('#viewport').evaluate(el=>getComputedStyle(el).cursor),'none','native local cursor active by default');
+  await pages.viewer.locator('#local-cursor').uncheck();
+  assert.equal(await pages.viewer.locator('#viewport').evaluate(el=>getComputedStyle(el).cursor),'none','single captured cursor when local cursor unchecked');
+  await pages.viewer.locator('#local-cursor').check();
   await pages.viewer.screenshot({path:path.join(artifacts,'openremote-session.png')});
   assert.ok(inputs.every(e=>e.side==='host'&&e.sessionId==='renderer-smoke-session'));
 

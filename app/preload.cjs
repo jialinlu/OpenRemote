@@ -9,5 +9,6 @@ methods.push('session-stats', 'session-ready', 'show-session', 'toggle-fullscree
 methods.push('pick-send-files', 'list-local-dir', 'open-local-file', 'read-file-chunk', 'begin-receive-file', 'write-receive-chunk', 'finish-receive-file', 'abort-file-transfer', 'open-received-folder');
 methods.push('retry-pair', 'cancel-pair', 'pause-hosting', 'session-failed', 'set-session-view-only');
 for (const name of methods) api[name.replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = (...args) => ipcRenderer.invoke(`bridge:${name}`, ...args);
+api.fastMove = (sessionId, event) => ipcRenderer.send('bridge:fast-move', sessionId, event);
 api.onEvent = callback => { const listener = (_, event) => callback(event); ipcRenderer.on('bridge:event', listener); return () => ipcRenderer.removeListener('bridge:event', listener); };
 contextBridge.exposeInMainWorld('bridge', Object.freeze(api));
