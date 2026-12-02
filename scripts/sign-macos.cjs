@@ -11,6 +11,16 @@ const plist = require('plist');
 const exec = promisify(execFile);
 const APP_ID = 'local.bridgedesk.desktop';
 
+async function resolveSigningIdentity() {
+  if (process.env.OPENREMOTE_MACOS_IDENTITY) return process.env.OPENREMOTE_MACOS_IDENTITY;
+  try {
+    const { stdout } = await exec('/usr/bin/security', ['find-identity', '-v', '-p', 'codesigning']);
+    const match = /([0-9A-F]{40})\s+"OpenRemote Local Code Signing"/i.exec(stdout);
+    if (match) return match[1];
+  } catch {}
+  return '-';
+}
+
 async function sign(options) {
   if (process.platform !== 'darwin') throw new Error('macOS signing must run on macOS.');
   if (!options || typeof options.app !== 'string' || options.platform && options.platform !== 'darwin') throw new Error('Expected a macOS app path.');
@@ -28,8 +38,10 @@ async function sign(options) {
   for (const filename of nativeTools.keys()) {
     if (!(await fs.stat(filename)).isFile()) throw new Error(`Missing bundled native tool: ${filename}`);
   }
+  const signingIdentity = await resolveSigningIdentity();
+  const isAdhoc = signingIdentity === '-';
   await signAsync({
-    app: appPath, platform: 'darwin', identity: '-', identityValidation: false,
+    app: appPath, platform: 'darwin', identity: signingIdentity, identityValidation: false,
     strictVerify: true, preAutoEntitlements: false, preEmbedProvisioningProfile: false,
     // osx-sign discovers Mach-O code in Resources and signs deepest-first.
     // Do not use --deep for signing or introduce a custom designated requirement.
@@ -49,8 +61,11 @@ async function sign(options) {
     await exec('/usr/bin/codesign', ['--verify', '--deep', '--strict', '--verbose=2', filename]);
   }
   const signature = (await exec('/usr/bin/codesign', ['--display', '--verbose=4', appPath])).stderr;
-  if (!signature.includes(`Identifier=${APP_ID}\n`) || !signature.includes('Signature=adhoc')) throw new Error('Final signature identity mismatch.');
-  console.log(`Ad-hoc signed and verified: ${appPath} (${APP_ID})`);
+  if (!signature.includes(`Identifier=${APP_ID}\n`)) throw new Error('Final signature identity mismatch.');
+  if (isAdhoc ? !signature.includes('Signature=adhoc') : !signature.includes('Authority=')) {
+    throw new Error('Final signature authority mismatch.');
+  }
+  console.log(`${isAdhoc ? 'Ad-hoc' : `Certificate (${signingIdentity.slice(0, 12)})`} signed and verified: ${appPath} (${APP_ID})`);
 }
 
 module.exports = sign;
