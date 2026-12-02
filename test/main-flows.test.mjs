@@ -376,6 +376,18 @@ test('terminal approval belongs to one request and cannot be reused after cancel
   const pending = [], windows = [];
   const app = await desktop(t, { terminalDialog: options => new Promise(resolve => pending.push({options,resolve})), terminalWindows:windows });
   await app.pair();
+  // Unattended peers open terminal sessions immediately without prompting the local owner.
+  const unattendedId = randomUUID();
+  app.fromPeer('terminal-request', { sessionId: unattendedId, inputPolicyVersion: 1 });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pending.length, 0);
+  assert.equal((await app.control('snapshot')).session?.sessionId, unattendedId);
+  assert.equal(windows.at(-1)?.options.unattended, true);
+  await app.control('disconnect', unattendedId);
+  windows.length = 0;
+
+  // Confirm-mode peers still require explicit one-shot owner approval.
+  await app.control('peer-desktop-access', app.peer.id, 'confirm');
   const request = () => {
     const id = randomUUID();
     app.fromPeer('terminal-request', {sessionId:id, inputPolicyVersion:1});

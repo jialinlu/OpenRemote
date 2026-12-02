@@ -23,6 +23,10 @@
     <div class="remote-actions">
       <select id="display-select" aria-label="切换远端显示器" hidden></select>
       <button id="audio-toggle" type="button" aria-pressed="false" hidden>声音：关</button>
+      <label class="control-switch" id="local-cursor-wrap" hidden>
+        <input type="checkbox" id="local-cursor">
+        <span>本地光标</span>
+      </label>
       <label class="control-switch" id="clipboard-sync-wrap" hidden>
         <input type="checkbox" id="clipboard-sync">
         <span>同步剪贴板</span>
@@ -45,6 +49,7 @@
     <video id="remote-video" autoplay playsinline muted></video>
     <audio id="remote-audio" autoplay muted></audio>
     <textarea id="keyboard-input" class="keyboard-input" aria-label="远程键盘输入" aria-describedby="keyboard-hint" autocomplete="off" autocapitalize="off" spellcheck="false" rows="1" disabled></textarea>
+    <div id="ime-preedit" class="ime-preedit" aria-hidden="true" hidden></div>
     <div class="video-placeholder" id="video-placeholder">
       <div class="connection-spinner" aria-hidden="true"></div>
       <h2 id="placeholder-title">正在进入远程桌面</h2>

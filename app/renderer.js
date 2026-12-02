@@ -155,9 +155,9 @@ function peerRow(id) {
   const accessSelect = node('select', 'peer-access-select');
   accessSelect.setAttribute('aria-describedby', name.id);
   accessSelect.append(
-    new Option('允许直接连接桌面', 'unattended'),
-    new Option('连接桌面需本机确认', 'confirm'),
-    new Option('仅允许申请远程终端', 'terminal-only'),
+    new Option('允许直接连接桌面与终端', 'unattended'),
+    new Option('连接桌面或终端需本机确认', 'confirm'),
+    new Option('仅允许申请远程终端（需确认）', 'terminal-only'),
   );
   accessSelect.addEventListener('change', () => run(async () => {
     try { await api.peerDesktopAccess(id, accessSelect.value); }

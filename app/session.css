@@ -163,8 +163,9 @@ button:disabled, input:disabled, select:disabled, .control-switch:has(input:disa
 .viewport:focus-visible { outline: 2px solid var(--or-focus, #fff); outline-offset: -2px; }
 .keyboard-input {
   position: absolute;
-  width: 1px;
-  height: 1px;
+  width: 2px;
+  height: 20px;
+  line-height: 20px;
   margin: 0;
   padding: 0;
   border: 0;
@@ -173,6 +174,34 @@ button:disabled, input:disabled, select:disabled, .control-switch:has(input:disa
   overflow: hidden;
   pointer-events: none;
   font-size: 16px;
+}
+.ime-preedit {
+  position: absolute;
+  z-index: 6;
+  max-width: min(420px, calc(100% - 16px));
+  padding: 4px 10px;
+  border: 1px solid var(--or-brand-text, #62abf5);
+  border-radius: 6px;
+  background: rgba(24, 26, 30, 0.94);
+  color: #fff;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 20px;
+  letter-spacing: 0.25px;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48);
+}
+.ime-preedit::after {
+  content: "";
+  display: inline-block;
+  width: 1.5px;
+  height: 14px;
+  margin-left: 2px;
+  vertical-align: -2px;
+  background: var(--or-brand-text, #62abf5);
 }
 .video-placeholder {
   position: absolute;

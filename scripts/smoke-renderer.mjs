@@ -540,10 +540,16 @@ try {
   const beforeComposition=inputs.length;
   await pages.viewer.locator('#keyboard-input').evaluate(el=>{
     el.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+    el.value="ni'hao";el.dispatchEvent(new InputEvent('input',{bubbles:true,data:"ni'hao",isComposing:true,inputType:'insertCompositionText'}));
+  });
+  assert.equal(await pages.viewer.locator('#ime-preedit').isVisible(), true, 'live pinyin preedit pill is shown while composing');
+  assert.equal(await pages.viewer.locator('#ime-preedit').textContent(), "ni'hao");
+  await pages.viewer.locator('#keyboard-input').evaluate(el=>{
     el.value='中文';el.dispatchEvent(new InputEvent('input',{bubbles:true,data:'中文',isComposing:true,inputType:'insertCompositionText'}));
     el.dispatchEvent(new CompositionEvent('compositionend',{bubbles:true,data:'中文'}));
     el.dispatchEvent(new InputEvent('input',{bubbles:true,data:'中文',inputType:'insertText'}));
   });
+  assert.equal(await pages.viewer.locator('#ime-preedit').isVisible(), false, 'pinyin preedit pill hides immediately on compositionend');
   await until(()=>inputs.slice(beforeComposition).some(e=>e.type==='text'),'IME commit');
   assert.deepEqual(inputs.slice(beforeComposition).filter(e=>e.type==='text').map(e=>e.text),['中文'],'composition is committed exactly once');
   assert.equal(await pages.viewer.locator('#send-text').count(),0,'no manual text feature');

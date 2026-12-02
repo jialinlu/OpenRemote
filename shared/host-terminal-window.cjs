@@ -14,9 +14,16 @@ const keyNames = {
 const modifiers = {ControlLeft:'control', ControlRight:'control', ShiftLeft:'shift', ShiftRight:'shift',
   AltLeft:'alt', AltRight:'alt', MetaLeft:'meta', MetaRight:'meta'};
 
+const ptyKeyMap = {
+  Enter: '\r', NumpadEnter: '\r', Escape: '\x1b', Backspace: '\x7f', Tab: '\t',
+  Delete: '\x1b[3~', Insert: '\x1b[2~', Home: '\x1b[H', End: '\x1b[F', PageUp: '\x1b[5~', PageDown: '\x1b[6~',
+  ArrowUp: '\x1b[A', ArrowDown: '\x1b[B', ArrowRight: '\x1b[C', ArrowLeft: '\x1b[D', Space: ' ',
+};
+
 class HostTerminalWindow {
-  constructor({BrowserWindow, appDir, peerName, onReady, onFocus, onEnd}) {
+  constructor({BrowserWindow, appDir, peerName, unattended = false, onReady, onFocus, onEnd}) {
     this.peerName = peerName;
+    this.unattended = unattended === true;
     this.onReady = onReady;
     this.onFocus = onFocus;
     this.onEnd = onEnd;
@@ -38,7 +45,7 @@ class HostTerminalWindow {
     window.on('hide', () => { if (this.pty && !window.isVisible()) this.end('本机已隐藏终端，共享已结束。'); });
     window.on('minimize', () => this.end('本机已最小化终端，共享已结束。'));
     window.on('focus', () => { if (!this.closed) this.onFocus?.(true); });
-    window.on('blur', () => { this.release(); if (!this.closed) this.onFocus?.(false); });
+    window.on('blur', () => { this.release(); if (!this.closed && !this.unattended) this.onFocus?.(false); });
     window.loadFile(path.join(appDir,'host-terminal.html')).catch(() => this.end('无法打开本机终端。'));
   }
   isCaller(event) {
@@ -48,10 +55,11 @@ class HostTerminalWindow {
   ready(cols,rows) {
     if (this.pty || this.closed) throw new Error('终端窗口尚未就绪。');
     this.window.show();
+    if (this.unattended && typeof this.window.focus === 'function') this.window.focus();
     if (!this.window.isVisible()) throw new Error('终端窗口未显示。');
     try {
       this.pty = createLocalTerminal({cols,rows,onData:text => this.output(text), onExit:() => this.end('本机命令行已退出。')});
-      this.onFocus?.(this.window.isFocused());
+      this.onFocus?.(this.unattended ? true : this.window.isFocused());
       this.onReady();
       return {peerName:this.peerName};
     } catch (error) { this.end('无法启动本机命令行，请检查终端组件。'); throw error; }
@@ -87,11 +95,14 @@ class HostTerminalWindow {
   release() { this.keys.clear(); }
   input(event) {
     if (event?.type === 'release') { this.release(); return; }
-    if (!this.pty || this.closed || !this.window.isFocused() || !this.window.isVisible()) return;
+    if (!this.pty || this.closed || !this.window.isVisible()) return;
+    const focused = this.window.isFocused();
+    if (!focused && !this.unattended) return;
     const contents = this.window.webContents;
     if (event?.type === 'text') {
       if (typeof event.text !== 'string' || Buffer.byteLength(event.text) > 16384 || event.text.includes('\0')) throw new Error('无效终端输入。');
-      if (event.text) return contents.insertText(event.text);
+      if (!event.text) return;
+      return focused ? contents.insertText(event.text) : this.pty.write(event.text);
     } else if (event?.type === 'key' && typeof event.code === 'string' && ['up','down'].includes(event.state)) {
       if (Object.hasOwn(modifiers,event.code)) {
         if (event.state === 'down') this.keys.add(event.code);
@@ -108,6 +119,22 @@ class HostTerminalWindow {
       // System shortcuts and clipboard accelerators belong to the machine at the keyboard.
       if (!keyCode || held.includes('meta') || (held.includes('control') && keyCode === 'V') ||
         (keyCode === 'Insert' && (held.includes('control') || held.includes('shift')))) return;
+      if (!focused) {
+        if (event.state !== 'down') return;
+        if (held.includes('control') && /^[A-Z]$/.test(keyCode)) {
+          this.pty.write(String.fromCharCode(keyCode.charCodeAt(0) - 64));
+          return;
+        }
+        if (Object.hasOwn(ptyKeyMap, event.code)) {
+          this.pty.write(ptyKeyMap[event.code]);
+          return;
+        }
+        if (/^[A-Z0-9]$/.test(keyCode) && !held.includes('alt')) {
+          this.pty.write(held.includes('shift') ? keyCode : keyCode.toLowerCase());
+          return;
+        }
+        return;
+      }
       contents.sendInputEvent({type:event.state === 'down' ? 'keyDown' : 'keyUp',keyCode,modifiers:held});
     } else if (event?.type === 'scroll' && [event.dx,event.dy].every(n => Number.isFinite(n) && Math.abs(n) <= 2000)) {
       const [width,height] = this.window.getContentSize();

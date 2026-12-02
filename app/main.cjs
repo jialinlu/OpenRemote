@@ -353,6 +353,7 @@ function startSession(peer, sessionId, role, inputPolicyVersion, kind = 'desktop
       active.terminalAccepted = true;
       active.terminalFocused = true;
       hostTerminal = new HostTerminalWindow({ BrowserWindow, appDir: __dirname, peerName: peer.name,
+        unattended: peerDesktopAccess(peer) === 'unattended',
         onReady: () => { if (gate.active === active) emit('session-start', { ...active, settings: data.settings }); },
         onFocus: focused => { if (gate.active === active && active.terminalFocused !== focused) { active.terminalFocused = focused; changed(); } },
         onEnd: reason => { if (gate.active === active) stopSession(reason); },
@@ -527,7 +528,20 @@ async function receive(message) {
   }
   if (type === 'terminal-request') {
     if (gate.matches(peer.id, payload.sessionId)) return;
-    try { await requestHostConsent(peer, payload, 'terminal'); }
+    try {
+      if (!data.settings.hostEnabled || peer.allowControl !== true) throw new Error('此设备未获准控制本机。');
+      const access = peerDesktopAccess(peer);
+      if (access === 'unattended') {
+        const isLocked = locked || powerMonitor.getSystemIdleState(1) === 'locked';
+        if (suspended || (isLocked && !data.settings.allowWhenLocked)) {
+          throw new Error('被控电脑已锁屏或休眠，请先在本机解锁（或在被控端设置开启锁屏连接）。');
+        }
+        if (isLocked) wakeLocalDisplay();
+        startSession(peer, payload.sessionId, 'host', payload.inputPolicyVersion, 'terminal');
+      } else {
+        await requestHostConsent(peer, payload, 'terminal');
+      }
+    }
     catch (error) { if (peerFor(peer.id) === peer) send(peer, 'session-rejected', {sessionId:payload.sessionId, reason:error.message}); }
     return;
   }
@@ -980,18 +994,26 @@ function setupIpc() {
       try { send(peerFor(gate.active.peerId), 'session-stats', { sessionId, stats }); } catch {}
     }
   });
+  let cachedBounds = null, cachedDisplayId = null, cachedAt = 0;
   bind('input', (sessionId, event) => {
     if (!gate.canInject(sessionId, event?.inputRevision) || !data.settings.hostEnabled || !peerFor(gate.active.peerId)?.allowControl) throw new Error('输入未获授权。');
     if (gate.active.kind === 'terminal') return hostTerminal?.input(event);
-    const display = screen.getAllDisplays().find(d => d.id === gate.active.displayId);
-    if (!display) { stopSession('被控显示器已断开。'); return; }
-    const scale = Number.isFinite(display.scaleFactor) && display.scaleFactor > 0 ? display.scaleFactor : 1;
-    const bounds = process.platform === 'win32'
-      ? (typeof screen.dipToScreenRect === 'function'
-          ? screen.dipToScreenRect(null, display.bounds)
-          : { x: Math.round(display.bounds.x * scale), y: Math.round(display.bounds.y * scale),
-              width: Math.round(display.bounds.width * scale), height: Math.round(display.bounds.height * scale) })
-      : { ...display.bounds, scaleFactor: scale };
+    const now = Date.now();
+    let bounds = cachedBounds;
+    if (!bounds || cachedDisplayId !== gate.active.displayId || now - cachedAt > 400 || event?.type !== 'move') {
+      const display = screen.getAllDisplays().find(d => d.id === gate.active.displayId);
+      if (!display) { cachedBounds = null; stopSession('被控显示器已断开。'); return; }
+      const scale = Number.isFinite(display.scaleFactor) && display.scaleFactor > 0 ? display.scaleFactor : 1;
+      bounds = process.platform === 'win32'
+        ? (typeof screen.dipToScreenRect === 'function'
+            ? screen.dipToScreenRect(null, display.bounds)
+            : { x: Math.round(display.bounds.x * scale), y: Math.round(display.bounds.y * scale),
+                width: Math.round(display.bounds.width * scale), height: Math.round(display.bounds.height * scale) })
+        : { ...display.bounds, scaleFactor: scale };
+      cachedBounds = bounds;
+      cachedDisplayId = gate.active.displayId;
+      cachedAt = now;
+    }
     native.inject(event, bounds);
   });
 }
@@ -1063,7 +1085,7 @@ else {
     powerMonitor.on('resume', () => { suspended = false; });
     powerMonitor.on('lock-screen', () => {
       locked = true;
-      const keepUnattended = gate.active?.role === 'host' && gate.active.kind === 'desktop' &&
+      const keepUnattended = gate.active?.role === 'host' &&
         data.settings.allowWhenLocked && peerDesktopAccess(peerFor(gate.active.peerId)) === 'unattended';
       if (!keepUnattended) stopSession('本机屏幕已锁定。');
     });
